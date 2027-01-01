@@ -11,6 +11,7 @@ from autogpu.models import (
     BYTES_PER_GB,
     CloneOptions,
     CloneResult,
+    GpuStockOption,
     Instance,
     InstanceSnapshot,
     Machine,
@@ -131,7 +132,7 @@ def filter_and_sort_machines(
             continue
         if wanted_gpus:
             name_low = m.gpu_name.lower()
-            if not any(w in name_low for w in wanted_gpus):
+            if name_low not in wanted_gpus:
                 continue
         if (
             max_price_per_gpu is not None
@@ -233,6 +234,40 @@ class AutoDLClient:
         res = await self._request_json("GET", "/api/v1/region/list", require_auth=False)
         items = res.get("data") or []
         return [Region.from_api(item) for item in items if isinstance(item, dict)]
+
+    async def get_region_gpu_options(
+        self, region_sign_list: list[str]
+    ) -> list[GpuStockOption]:
+        """获取指定地区的可用 GPU 型号列表与实时库存。"""
+        payload = {"region_sign_list": [r for r in region_sign_list if r]}
+        res = await self._request_json(
+            "POST", "/api/v1/machine/region/gpu_type", json_body=payload
+        )
+        raw_items = res.get("data") or []
+        options: list[GpuStockOption] = []
+        seen: set[str] = set()
+        if isinstance(raw_items, list):
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                for gpu_name, stock in entry.items():
+                    name = str(gpu_name).strip()
+                    if not name or name in seen:
+                        continue
+                    seen.add(name)
+                    if isinstance(stock, dict):
+                        idle = int(stock.get("idle_gpu_num") or 0)
+                        total = int(stock.get("total_gpu_num") or 0)
+                    else:
+                        idle, total = 0, 0
+                    options.append(
+                        GpuStockOption(
+                            gpu_name=name,
+                            idle_gpu_num=idle,
+                            total_gpu_num=total,
+                        )
+                    )
+        return options
 
     async def get_wallet_balance(self) -> float:
         res = await self._request_json("GET", "/api/v1/wallet")
@@ -388,6 +423,25 @@ class DemoAutoDLClient(AutoDLClient):
             Region("neimeng-A", "内蒙A区", "neimengDC1", True),
         ]
 
+    async def get_region_gpu_options(
+        self, region_sign_list: list[str]
+    ) -> list[GpuStockOption]:
+        await asyncio.sleep(0.05)
+        regions = set(region_sign_list)
+        if not regions or regions & {"west-B", "west-C"}:
+            return [
+                GpuStockOption("RTX 5090", idle_gpu_num=0, total_gpu_num=64),
+                GpuStockOption("RTX 5090D", idle_gpu_num=1, total_gpu_num=48),
+                GpuStockOption("RTX 4090", idle_gpu_num=1, total_gpu_num=320),
+                GpuStockOption("RTX 4090D", idle_gpu_num=2, total_gpu_num=180),
+                GpuStockOption("RTX 3090", idle_gpu_num=6, total_gpu_num=240),
+            ]
+        return [
+            GpuStockOption("RTX 5090", idle_gpu_num=2, total_gpu_num=80),
+            GpuStockOption("RTX 4090D", idle_gpu_num=4, total_gpu_num=160),
+            GpuStockOption("H20", idle_gpu_num=0, total_gpu_num=32),
+        ]
+
     async def get_wallet_balance(self) -> float:
         return 128.50
 
@@ -519,10 +573,8 @@ class DemoAutoDLClient(AutoDLClient):
             allowed = {r.strip() for r in region_sign_list if r.strip()}
             machines = [m for m in machines if m.region_sign in allowed]
         if gpu_type_name:
-            wanted = [g.strip().lower() for g in gpu_type_name if g.strip()]
-            machines = [
-                m for m in machines if any(w in m.gpu_name.lower() for w in wanted)
-            ]
+            wanted = {g.strip().lower() for g in gpu_type_name if g.strip()}
+            machines = [m for m in machines if m.gpu_name.lower() in wanted]
         return [m for m in machines if m.gpu_idle_num >= gpu_idle_num]
 
     async def clone_instance_payg(

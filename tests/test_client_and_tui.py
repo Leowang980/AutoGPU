@@ -7,7 +7,7 @@ import json
 
 import httpx
 import pytest
-from textual.widgets import Button, DataTable, Input, Switch
+from textual.widgets import Button, DataTable, Input, SelectionList, Switch
 
 from autogpu.app import AutoGPUApp, ConfirmCloneModal
 from autogpu.client import (
@@ -112,6 +112,7 @@ def test_filter_and_sort_machines() -> None:
     machines = [
         _sample_machine("m-expensive", "RTX 4090", idle=2, price_milli=2990),
         _sample_machine("m-cheap", "RTX 4090", idle=1, price_milli=1980),
+        _sample_machine("m-4090d", "RTX 4090D", idle=2, price_milli=1700),
         _sample_machine("m-offline", "RTX 4090", idle=4, price_milli=1500, on_line=4),
         _sample_machine("m-other-gpu", "RTX 3090", idle=4, price_milli=1200),
     ]
@@ -121,7 +122,44 @@ def test_filter_and_sort_machines() -> None:
         gpu_types=["RTX 4090"],
         max_price_per_gpu=2.5,
     )
+    # 选中 RTX 4090 不应误匹配 RTX 4090D
     assert [m.machine_id for m in matched] == ["m-cheap"]
+
+
+@pytest.mark.asyncio
+async def test_client_parses_region_gpu_options() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/machine/region/gpu_type":
+            body = json.loads(request.content.decode())
+            assert body == {"region_sign_list": ["west-B", "west-C"]}
+            return httpx.Response(
+                200,
+                content=json.dumps(
+                    {
+                        "code": "Success",
+                        "data": [
+                            {"RTX 5090": {"idle_gpu_num": 0, "total_gpu_num": 64}},
+                            {"RTX 5090D": {"idle_gpu_num": 3, "total_gpu_num": 48}},
+                            {"RTX 4090": {"idle_gpu_num": 12, "total_gpu_num": 320}},
+                        ],
+                    }
+                ).encode(),
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    client = AutoDLClient(token="fake-token")
+    client._client = httpx.AsyncClient(
+        base_url="https://www.autodl.com", transport=transport
+    )
+
+    opts = await client.get_region_gpu_options(["west-B", "west-C"])
+    assert [o.gpu_name for o in opts] == ["RTX 5090", "RTX 5090D", "RTX 4090"]
+    assert opts[1].idle_gpu_num == 3
+    assert opts[1].total_gpu_num == 48
+    assert "空闲 3/48" in opts[1].display_label
+
+    await client.close()
 
 
 @pytest.mark.asyncio
@@ -180,16 +218,29 @@ async def test_tui_demo_flow_query_and_dry_run_snipe() -> None:
         assert app.query_one("#inp-expand-gb", Input).value == "50"
         assert app.query_one("#sw-copy-data", Switch).value is True
 
-        # 点击 GPU 快捷预设按钮
-        await pilot.click("#preset-rtx-4090d")
-        assert "RTX 4090D" in app.query_one("#inp-gpu-types", Input).value
+        # 验证已动态抓取当前地区的 GPU 可选列表
+        selector = app.query_one("#gpu-selector", SelectionList)
+        assert selector.option_count == 5
+        assert [o.gpu_name for o in app.gpu_options] == [
+            "RTX 5090",
+            "RTX 5090D",
+            "RTX 4090",
+            "RTX 4090D",
+            "RTX 3090",
+        ]
+
+        # 在多选列表中勾选 RTX 4090D
+        selector.select("RTX 4090D")
+        await pilot.pause(0.1)
+        assert list(selector.selected) == ["RTX 4090D"]
 
         # 查询可用 GPU 机器
         await pilot.click("#btn-query")
         await pilot.pause(0.3)
         mach_table = app.query_one("#machines-table", DataTable)
-        assert mach_table.row_count >= 1
+        assert mach_table.row_count == 1
         assert app.selected_machine is not None
+        assert app.selected_machine.gpu_name == "RTX 4090D"
 
         # 开启自动抢卡（Dry-Run 模式下应立即命中并自动停止）
         await pilot.click("#btn-snipe")

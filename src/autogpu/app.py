@@ -21,9 +21,11 @@ from textual.widgets import (
     Input,
     Label,
     RichLog,
+    SelectionList,
     Static,
     Switch,
 )
+from textual.widgets.selection_list import Selection
 
 from autogpu.client import (
     APIError,
@@ -34,11 +36,17 @@ from autogpu.client import (
     filter_and_sort_machines,
 )
 from autogpu.config import CONFIG_FILE, UserConfig, load_config, save_config
-from autogpu.models import CloneOptions, Instance, InstanceSnapshot, Machine, Region
+from autogpu.models import (
+    CloneOptions,
+    GpuStockOption,
+    Instance,
+    InstanceSnapshot,
+    Machine,
+    Region,
+)
 from autogpu.notifier import notify_all
 
 MIN_POLL_INTERVAL = 5.0
-GPU_PRESETS = ["RTX 4090", "RTX 4090D", "RTX 5090", "RTX 3090", "A100", "H20"]
 
 
 def _now_str() -> str:
@@ -159,6 +167,7 @@ class AutoGPUApp(App[None]):
 
     BINDINGS = [
         Binding("r", "refresh_instances", "刷新实例"),
+        Binding("g", "refresh_gpu_options", "拉取GPU选项"),
         Binding("m", "query_machines", "查可用GPU"),
         Binding("c", "clone_selected", "克隆选中"),
         Binding("s", "toggle_snipe", "开始/停止抢卡"),
@@ -251,7 +260,7 @@ class AutoGPUApp(App[None]):
 
     #config-box {
         height: auto;
-        max-height: 20;
+        max-height: 24;
         border: round $primary-darken-1;
         padding: 0 1;
         background: $panel;
@@ -294,16 +303,27 @@ class AutoGPUApp(App[None]):
         content-align-vertical: middle;
     }
 
-    #preset-row {
+    #gpu-header-row {
         height: 3;
         align-vertical: middle;
     }
 
-    .preset-btn {
-        min-width: 8;
-        height: 1;
-        margin-right: 1;
-        padding: 0 1;
+    #gpu-selected-summary {
+        width: 1fr;
+        content-align-vertical: middle;
+        color: $accent;
+    }
+
+    .mini-btn {
+        min-width: 10;
+        height: 3;
+        margin-left: 1;
+    }
+
+    #gpu-selector {
+        height: 6;
+        border: round $secondary;
+        margin-bottom: 1;
     }
 
     #action-row {
@@ -380,6 +400,7 @@ class AutoGPUApp(App[None]):
             self.client = AutoDLClient(token=self.cfg.token)
 
         self.regions: list[Region] = []
+        self.gpu_options: list[GpuStockOption] = []
         self.instances: list[Instance] = []
         self.machines: list[Machine] = []
         self.selected_instance: Instance | None = None
@@ -390,6 +411,7 @@ class AutoGPUApp(App[None]):
 
         self._snipe_task: asyncio.Task[None] | None = None
         self._snipe_round: int = 0
+        self._gpu_options_loaded_once: bool = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -419,29 +441,23 @@ class AutoGPUApp(App[None]):
                         yield Label("保留服务地址", classes="switch-label")
 
                     with Horizontal(classes="form-row"):
-                        yield Label("目标 GPU 型号:", classes="field-label")
-                        yield Input(
-                            value=", ".join(self.cfg.default_gpu_types),
-                            placeholder="逗号分隔，如 RTX 4090, RTX 4090D（留空=不限）",
-                            id="inp-gpu-types",
-                            classes="field-input",
-                        )
-
-                    with Horizontal(id="preset-row"):
-                        yield Label("快捷追加 GPU:", classes="field-label")
-                        for preset in GPU_PRESETS:
-                            safe_id = "preset-" + preset.lower().replace(" ", "-")
-                            yield Button(preset, id=safe_id, classes="preset-btn")
-                        yield Button("清空", id="preset-clear", classes="preset-btn")
-
-                    with Horizontal(classes="form-row"):
                         yield Label("目标地区列表:", classes="field-label")
                         yield Input(
                             value="",
-                            placeholder="选实例后自动填充同数据中心区，如 west-B, west-C（留空=全部区）",
+                            placeholder="选实例后自动填充同数据中心区，修改后按回车刷新可选GPU",
                             id="inp-regions",
                             classes="field-input",
                         )
+
+                    with Horizontal(id="gpu-header-row"):
+                        yield Static(
+                            "目标 GPU（空格/点击多选，留空=不限）: 加载中...",
+                            id="gpu-selected-summary",
+                        )
+                        yield Button("刷新GPU选项 (g)", id="btn-gpu-refresh", classes="mini-btn")
+                        yield Button("清空已选", id="btn-gpu-clear", classes="mini-btn")
+
+                    yield SelectionList[str](id="gpu-selector")
 
                     with Horizontal(classes="form-row"):
                         yield Label("GPU 卡数:", classes="field-label")
@@ -639,6 +655,12 @@ class AutoGPUApp(App[None]):
         self.query_one("#inp-gpu-num", Input).value = str(max(1, inst.req_gpu_amount))
 
         self._update_selected_instance_card("正在读取镜像快照信息...")
+        await asyncio.gather(
+            self._load_snapshot_for(inst),
+            self._load_gpu_options(peer_regions),
+        )
+
+    async def _load_snapshot_for(self, inst: Instance) -> None:
         try:
             snap = await self.client.get_instance_snapshot(inst.uuid)
             # 防止快速切换时竞态覆盖
@@ -647,6 +669,58 @@ class AutoGPUApp(App[None]):
                 self._update_selected_instance_card()
         except Exception as exc:
             self._update_selected_instance_card(f"快照读取失败（仍可尝试克隆）: {exc}")
+
+    def _update_gpu_summary(self) -> None:
+        selector = self.query_one("#gpu-selector", SelectionList)
+        selected = [str(v) for v in selector.selected]
+        summary = self.query_one("#gpu-selected-summary", Static)
+        if selected:
+            summary.update(f"已选目标 GPU ({len(selected)}): {', '.join(selected)}")
+        else:
+            summary.update("已选目标 GPU: 不限（点击下方复选框可多选具体型号）")
+
+    async def _load_gpu_options(self, region_sign_list: list[str] | None = None) -> None:
+        regions = (
+            region_sign_list
+            if region_sign_list is not None
+            else _parse_csv(self.query_one("#inp-regions", Input).value)
+        )
+        selector = self.query_one("#gpu-selector", SelectionList)
+        previous_selected = (
+            [str(v) for v in selector.selected]
+            if self._gpu_options_loaded_once
+            else list(self.cfg.default_gpu_types)
+        )
+        try:
+            options = await self.client.get_region_gpu_options(regions)
+        except Exception as exc:
+            self._log(f"[yellow]拉取地区可用 GPU 选项失败: {exc}[/]")
+            self._update_gpu_summary()
+            return
+
+        # 若用户之前勾选的卡型暂未出现在列表中，补一条 (0/0) 以便保留勾选状态
+        existing_names = {opt.gpu_name for opt in options}
+        for prev in previous_selected:
+            if prev and prev not in existing_names:
+                options.append(GpuStockOption(prev, 0, 0))
+                existing_names.add(prev)
+
+        self.gpu_options = options
+        self._gpu_options_loaded_once = True
+
+        prev_set = set(previous_selected)
+        selector.clear_options()
+        selector.add_options(
+            [
+                Selection(opt.display_label, opt.gpu_name, opt.gpu_name in prev_set)
+                for opt in options
+            ]
+        )
+        self._update_gpu_summary()
+        self._log(
+            f"[green]已获取当前地区 {len(options)} 种可选 GPU 型号"
+            f"（地区: {', '.join(regions) or '全部'}）。[/]"
+        )
 
     def _update_selected_instance_card(self, extra: str = "") -> None:
         box = self.query_one("#selected-instance-box", Static)
@@ -675,7 +749,9 @@ class AutoGPUApp(App[None]):
         if self.selected_instance is None:
             raise ValueError("请先在左侧列表选择一个要克隆的源实例。")
 
-        gpu_types = _parse_csv(self.query_one("#inp-gpu-types", Input).value)
+        gpu_types = [
+            str(v) for v in self.query_one("#gpu-selector", SelectionList).selected
+        ]
         regions = _parse_csv(self.query_one("#inp-regions", Input).value)
 
         try:
@@ -896,6 +972,14 @@ class AutoGPUApp(App[None]):
     def _on_copy_data_changed(self) -> None:
         self._update_selected_instance_card()
 
+    @on(SelectionList.SelectedChanged, "#gpu-selector")
+    def _on_gpu_selection_changed(self) -> None:
+        self._update_gpu_summary()
+
+    @on(Input.Submitted, "#inp-regions")
+    def _on_regions_submitted(self) -> None:
+        self.action_refresh_gpu_options()
+
     @on(DataTable.RowHighlighted, "#instances-table")
     def _on_instance_highlighted(self, event: DataTable.RowHighlighted) -> None:
         row_key = str(event.row_key.value) if event.row_key else ""
@@ -934,6 +1018,11 @@ class AutoGPUApp(App[None]):
         bid = event.button.id or ""
         if bid == "btn-refresh":
             self.action_refresh_instances()
+        elif bid == "btn-gpu-refresh":
+            self.action_refresh_gpu_options()
+        elif bid == "btn-gpu-clear":
+            self.query_one("#gpu-selector", SelectionList).deselect_all()
+            self._update_gpu_summary()
         elif bid == "btn-query":
             self.action_query_machines()
         elif bid == "btn-clone-now":
@@ -942,18 +1031,12 @@ class AutoGPUApp(App[None]):
             self.action_toggle_snipe()
         elif bid == "btn-token":
             self.action_open_token_modal()
-        elif bid == "preset-clear":
-            self.query_one("#inp-gpu-types", Input).value = ""
-        elif bid.startswith("preset-"):
-            label = str(event.button.label)
-            inp = self.query_one("#inp-gpu-types", Input)
-            existing = _parse_csv(inp.value)
-            if label not in existing:
-                existing.append(label)
-                inp.value = ", ".join(existing)
 
     def action_refresh_instances(self) -> None:
         self.run_worker(self._load_account_and_instances(), exclusive=False)
+
+    def action_refresh_gpu_options(self) -> None:
+        self.run_worker(self._load_gpu_options(), exclusive=False)
 
     def action_query_machines(self) -> None:
         try:

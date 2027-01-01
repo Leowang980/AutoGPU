@@ -48,6 +48,19 @@ class Region:
 
 
 @dataclass(slots=True)
+class GpuStockOption:
+    """指定地区下可供筛选的 GPU 型号及实时库存。"""
+
+    gpu_name: str
+    idle_gpu_num: int = 0
+    total_gpu_num: int = 0
+
+    @property
+    def display_label(self) -> str:
+        return f"{self.gpu_name}  (空闲 {self.idle_gpu_num}/{self.total_gpu_num})"
+
+
+@dataclass(slots=True)
 class Instance:
     uuid: str
     name: str
