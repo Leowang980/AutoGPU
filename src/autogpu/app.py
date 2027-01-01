@@ -1,4 +1,9 @@
-"""AutoGPU Textual TUI 主界面：查看实例 -> 选择源实例 -> 克隆（系统盘+数据盘）-> 手动选卡 / 自动蹲守抢卡。"""
+"""AutoGPU Textual TUI（Claude Code / Codex 风格极简单栏工作流）。
+
+流程：
+  [1] 源实例 -> [2] 目标 GPU（自动锁定源实例所在区，大视窗多选）-> [3] 机台与自动抢卡监控
+底部提供类 Codex/Claude Code 的 `❯` 斜杠命令栏与单键快捷键。
+"""
 
 from __future__ import annotations
 
@@ -6,18 +11,17 @@ import asyncio
 import json
 import random
 from datetime import datetime
-from typing import Any
+from typing import Literal
 
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Container, Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
+    ContentSwitcher,
     DataTable,
-    Footer,
-    Header,
     Input,
     Label,
     RichLog,
@@ -47,19 +51,15 @@ from autogpu.models import (
 from autogpu.notifier import notify_all
 
 MIN_POLL_INTERVAL = 5.0
+StepId = Literal["step-instances", "step-gpus", "step-monitor"]
 
 
 def _now_str() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
-def _parse_csv(text: str) -> list[str]:
-    normalized = text.replace("，", ",")
-    return [part.strip() for part in normalized.split(",") if part.strip()]
-
-
 class TokenModal(ModalScreen[tuple[str, str] | None]):
-    """配置 AutoDL Authorization Token 与可选 Webhook 的弹窗。"""
+    """配置 AutoDL Authorization Token 与可选 Webhook 的极简弹窗。"""
 
     BINDINGS = [Binding("escape", "cancel", "取消")]
 
@@ -70,31 +70,30 @@ class TokenModal(ModalScreen[tuple[str, str] | None]):
 
     def compose(self) -> ComposeResult:
         with Container(id="token-dialog"):
-            yield Static("配置 AutoDL 登录凭证（Authorization Token）", classes="modal-title")
+            yield Static("◆ 配置 AutoDL 登录凭证", classes="modal-title")
             yield Static(
-                "获取方法：\n"
-                "1. 在浏览器登录 https://www.autodl.com/console/instance/list\n"
-                "2. 按 F12 打开开发者工具 -> Network，任选一个 api/v1 请求，复制 Request Header 中的 Authorization\n"
+                "1. 浏览器登录 https://www.autodl.com/console/instance/list\n"
+                "2. F12 -> Network 任选 api/v1 请求复制 Authorization 请求头\n"
                 "   （或在 Console 执行：copy(localStorage.getItem('token'))）\n"
-                f"3. 凭证将仅保存在本地 {CONFIG_FILE}（权限 0600）",
+                f"3. 仅保存在本地 {CONFIG_FILE}（权限 0600）",
                 classes="modal-help",
             )
-            yield Label("Authorization Token:")
+            yield Label("Authorization Token", classes="modal-label")
             yield Input(
                 value=self._current_token,
-                placeholder="粘贴你的 AutoDL Authorization Token...",
+                placeholder="粘贴 AutoDL Authorization Token...",
                 password=True,
                 id="token-input",
             )
-            yield Label("通知 Webhook URL（可选，支持飞书 / 钉钉机器人）:")
+            yield Label("通知 Webhook URL（可选，支持飞书 / 钉钉）", classes="modal-label")
             yield Input(
                 value=self._current_webhook,
                 placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...",
                 id="webhook-input",
             )
             with Horizontal(classes="modal-actions"):
+                yield Button("取消", id="token-cancel")
                 yield Button("保存并连接", variant="primary", id="token-save")
-                yield Button("取消", variant="default", id="token-cancel")
 
     def on_mount(self) -> None:
         self.query_one("#token-input", Input).focus()
@@ -114,7 +113,7 @@ class TokenModal(ModalScreen[tuple[str, str] | None]):
 
 
 class ConfirmCloneModal(ModalScreen[bool]):
-    """真实下单（非 Dry-Run）前的二次确认弹窗。"""
+    """真实下单（LIVE）前的二次确认弹窗。"""
 
     BINDINGS = [Binding("escape", "cancel", "取消")]
 
@@ -128,24 +127,25 @@ class ConfirmCloneModal(ModalScreen[bool]):
         m = self._machine
         total_price = m.price_per_gpu_hour * self._options.req_gpu_amount
         disk_text = (
-            f"拷贝系统盘 + 数据盘（扩容 {self._options.expand_data_disk_gb} GB）"
+            f"系统盘 + 数据盘（扩容 {self._options.expand_data_disk_gb} GB）"
             if self._options.copy_data_disk
-            else "仅拷贝系统盘（不拷贝数据盘）"
+            else "仅系统盘（不拷贝数据盘）"
         )
         with Container(id="confirm-dialog"):
-            yield Static("确认提交按量付费克隆订单？", classes="modal-title")
+            yield Static("◆ 确认提交按量付费克隆订单", classes="modal-title")
             yield Static(
-                f"源实例：{src.display_name} ({src.uuid})\n"
-                f"克隆内容：{disk_text}\n"
-                f"目标机器：{m.machine_alias} ({m.region_name} / {m.region_sign})\n"
-                f"目标 GPU：{m.gpu_name} × {self._options.req_gpu_amount} 卡（当前空闲 {m.gpu_idle_num}/{m.gpu_all_num}）\n"
-                f"预估单价：¥{total_price:.2f} / 小时（按量付费 payg）\n\n"
-                "提示：提交后将按 AutoDL 按量计费规则开始计费。",
+                f"源实例    {src.display_name} ({src.uuid})\n"
+                f"克隆内容  {disk_text}\n"
+                f"目标机器  {m.machine_alias} ({m.region_name})\n"
+                f"目标 GPU  {m.gpu_name} × {self._options.req_gpu_amount} 卡"
+                f"（空闲 {m.gpu_idle_num}/{m.gpu_all_num}）\n"
+                f"预估单价  ¥{total_price:.2f} / 小时（payg）\n\n"
+                "确认后将立即提交按量付费订单并开始计费。",
                 classes="modal-help",
             )
             with Horizontal(classes="modal-actions"):
-                yield Button("确认立即克隆", variant="error", id="confirm-ok")
-                yield Button("取消", variant="default", id="confirm-cancel")
+                yield Button("取消", id="confirm-cancel")
+                yield Button("确认克隆", variant="error", id="confirm-ok")
 
     def action_cancel(self) -> None:
         self.dismiss(False)
@@ -160,214 +160,312 @@ class ConfirmCloneModal(ModalScreen[bool]):
 
 
 class AutoGPUApp(App[None]):
-    """AutoDL 实例克隆与抢卡 TUI 应用。"""
+    """Claude Code / Codex 风格 AutoDL 实例克隆与抢卡 TUI。"""
 
-    TITLE = "AutoGPU · AutoDL 克隆实例与自动抢卡"
-    SUB_TITLE = "选择无卡实例 -> 克隆（系统盘+数据盘）-> 手动选卡 / 自动蹲守"
+    TITLE = "autodl"
 
     BINDINGS = [
-        Binding("r", "refresh_instances", "刷新实例"),
-        Binding("g", "refresh_gpu_options", "拉取GPU选项"),
-        Binding("m", "query_machines", "查可用GPU"),
-        Binding("c", "clone_selected", "克隆选中"),
-        Binding("s", "toggle_snipe", "开始/停止抢卡"),
-        Binding("t", "open_token_modal", "配置Token"),
-        Binding("q", "quit", "退出"),
+        Binding("1", "goto_step_1", "1:源实例", show=False),
+        Binding("2", "goto_step_2", "2:选GPU", show=False),
+        Binding("3", "goto_step_3", "3:抢卡", show=False),
+        Binding("slash", "focus_command", "/命令", show=False),
+        Binding("escape", "blur_command", "返回列表", show=False),
+        Binding("r", "refresh_instances", "刷新实例", show=False),
+        Binding("g", "refresh_gpu_options", "刷新GPU", show=False),
+        Binding("m", "query_machines", "查可用GPU", show=False),
+        Binding("c", "clone_selected", "克隆选中", show=False),
+        Binding("s", "toggle_snipe", "开始/停止抢卡", show=False),
+        Binding("d", "toggle_dry_run", "切Dry/Live", show=False),
+        Binding("k", "toggle_copy_disk", "切拷贝数据盘", show=False),
+        Binding("t", "open_token_modal", "Token", show=False),
+        Binding("q", "quit", "退出", show=False),
     ]
 
     CSS = """
     Screen {
         layout: vertical;
-        background: $surface;
+        background: #0d1117;
+        color: #e6edf3;
     }
 
-    #status-bar {
+    /* 顶部极简状态栏（Claude Code / Codex 风格） */
+    #top-bar {
         height: 3;
-        padding: 0 1;
-        background: $panel;
-        border-bottom: solid $primary-darken-2;
+        padding: 0 2;
+        background: #161b22;
+        border-bottom: solid #30363d;
         align-vertical: middle;
+    }
+
+    #brand {
+        width: auto;
+        color: #d97757;
+        text-style: bold;
+        padding-right: 2;
     }
 
     #status-account {
         width: 1fr;
-        content-align-vertical: middle;
+        color: #8b949e;
     }
 
     #status-mode {
         width: auto;
         padding: 0 2;
         text-style: bold;
-        content-align-vertical: middle;
     }
 
     .mode-dry {
-        background: $warning-darken-2;
-        color: $text;
+        color: #e3b341;
+        background: #2d2410;
     }
 
     .mode-live {
-        background: $error-darken-1;
-        color: $text;
+        color: #ff7b72;
+        background: #3b1718;
     }
 
     #status-snipe {
         width: auto;
+        padding-left: 2;
+        color: #58a6ff;
+    }
+
+    /* 步骤导航条 */
+    #step-nav {
+        height: 3;
         padding: 0 2;
-        content-align-vertical: middle;
-        color: $accent;
+        background: #0d1117;
+        border-bottom: solid #21262d;
+        align-vertical: middle;
     }
 
-    #main-body {
-        height: 1fr;
-        layout: horizontal;
-    }
-
-    #left-pane {
-        width: 40%;
-        min-width: 40;
-        border-right: solid $primary-darken-2;
-        padding: 0 1;
-    }
-
-    #right-pane {
-        width: 60%;
-        padding: 0 1;
-    }
-
-    .section-title {
+    .step-tab {
+        width: auto;
+        min-width: 14;
         height: 1;
-        margin-top: 1;
-        text-style: bold;
-        color: $accent;
+        margin-right: 2;
+        padding: 0 1;
+        border: none;
+        background: transparent;
+        color: #8b949e;
     }
 
+    .step-tab:hover {
+        color: #e6edf3;
+        background: #161b22;
+    }
+
+    .step-tab-active {
+        color: #0d1117;
+        background: #d97757;
+        text-style: bold;
+    }
+
+    #context-pill {
+        width: 1fr;
+        content-align-horizontal: right;
+        color: #8b949e;
+    }
+
+    /* 主单栏工作区 */
+    #stage {
+        height: 1fr;
+        padding: 1 2 0 2;
+    }
+
+    .pane {
+        height: 1fr;
+    }
+
+    .pane-header {
+        height: 2;
+        align-vertical: middle;
+        margin-bottom: 1;
+    }
+
+    .pane-title {
+        width: 1fr;
+        color: #e6edf3;
+        text-style: bold;
+    }
+
+    .pane-sub {
+        width: auto;
+        color: #8b949e;
+    }
+
+    /* Step 1: 源实例表（全宽大视窗） */
     #instances-table {
         height: 1fr;
-        min-height: 10;
-        border: round $primary-darken-1;
+        background: #0d1117;
+        border: solid #21262d;
     }
 
-    #selected-instance-box {
-        height: auto;
-        max-height: 9;
+    #instance-detail-strip {
+        height: 3;
         margin-top: 1;
+        padding: 0 1;
+        background: #161b22;
+        border-left: thick #d97757;
+        content-align-vertical: middle;
+        color: #c9d1d9;
+    }
+
+    /* Step 2: 大视窗 GPU 多选列表 + 紧凑配置条 */
+    #gpu-summary-bar {
+        height: 2;
+        align-vertical: middle;
         margin-bottom: 1;
-        padding: 0 1;
-        border: round $secondary;
-        background: $boost;
-    }
-
-    #config-box {
-        height: auto;
-        max-height: 24;
-        border: round $primary-darken-1;
-        padding: 0 1;
-        background: $panel;
-    }
-
-    .form-row {
-        height: 3;
-        align-vertical: middle;
-    }
-
-    .field-label {
-        width: 15;
-        content-align-vertical: middle;
-        color: $text-muted;
-    }
-
-    .field-label-short {
-        width: 13;
-        content-align-vertical: middle;
-        color: $text-muted;
-        padding-left: 1;
-    }
-
-    .field-input {
-        width: 1fr;
-    }
-
-    .field-input-sm {
-        width: 12;
-    }
-
-    #switch-row {
-        height: 3;
-        align-vertical: middle;
-    }
-
-    .switch-label {
-        width: auto;
-        padding: 0 1 0 1;
-        content-align-vertical: middle;
-    }
-
-    #gpu-header-row {
-        height: 3;
-        align-vertical: middle;
     }
 
     #gpu-selected-summary {
         width: 1fr;
-        content-align-vertical: middle;
-        color: $accent;
+        color: #58a6ff;
+        text-style: bold;
     }
 
-    .mini-btn {
-        min-width: 10;
-        height: 3;
-        margin-left: 1;
+    #gpu-region-badge {
+        width: auto;
+        padding: 0 1;
+        background: #161b22;
+        color: #7ee787;
     }
 
     #gpu-selector {
-        height: 6;
-        border: round $secondary;
-        margin-bottom: 1;
+        height: 1fr;
+        min-height: 10;
+        background: #161b22;
+        border: solid #30363d;
+        padding: 0 1;
     }
 
-    #action-row {
-        height: 3;
+    #inline-settings {
+        height: auto;
         margin-top: 1;
+        padding: 1 1 0 1;
+        background: #161b22;
+        border-top: solid #30363d;
+    }
+
+    .settings-row {
+        height: 3;
         align-vertical: middle;
     }
 
-    #action-row Button {
-        margin-right: 1;
+    .cfg-label {
+        width: auto;
+        padding: 0 1;
+        color: #8b949e;
+        content-align-vertical: middle;
     }
 
+    .cfg-input-xs {
+        width: 9;
+    }
+
+    .cfg-input-sm {
+        width: 12;
+    }
+
+    .cfg-input-md {
+        width: 1fr;
+    }
+
+    /* Step 3: 可用机器 + 流式日志 */
     #machines-table {
         height: 1fr;
         min-height: 8;
-        border: round $primary-darken-1;
+        background: #0d1117;
+        border: solid #21262d;
+    }
+
+    #monitor-actions {
+        height: 3;
+        margin: 1 0;
+        align-vertical: middle;
+    }
+
+    .inline-btn {
+        height: 3;
+        margin-right: 1;
+        min-width: 12;
+    }
+
+    #log-header {
+        height: 1;
+        color: #8b949e;
+        margin-top: 1;
     }
 
     #log-box {
-        height: 10;
-        border: round $primary-darken-2;
-        background: $surface-darken-1;
+        height: 11;
+        background: #0a0d12;
+        border-top: solid #21262d;
+        padding: 0 1;
     }
 
+    /* 底部 Claude Code / Codex 风格命令输入栏 */
+    #prompt-wrap {
+        height: 3;
+        padding: 0 2;
+        background: #161b22;
+        border-top: solid #30363d;
+        align-vertical: middle;
+    }
+
+    #prompt-glyph {
+        width: 3;
+        color: #d97757;
+        text-style: bold;
+        content-align-vertical: middle;
+    }
+
+    #cmd-input {
+        width: 1fr;
+        border: none;
+        background: #161b22;
+        color: #e6edf3;
+    }
+
+    #cmd-input:focus {
+        border: none;
+    }
+
+    #hint-bar {
+        height: 1;
+        padding: 0 2;
+        background: #0d1117;
+        color: #6e7681;
+    }
+
+    /* 弹窗样式 */
     TokenModal, ConfirmCloneModal {
         align: center middle;
+        background: rgba(0, 0, 0, 0.7);
     }
 
     #token-dialog, #confirm-dialog {
-        width: 78;
+        width: 76;
         height: auto;
         padding: 1 2;
-        border: thick $primary;
-        background: $surface;
+        border: solid #d97757;
+        background: #161b22;
     }
 
     .modal-title {
         text-style: bold;
-        color: $accent;
+        color: #d97757;
         margin-bottom: 1;
     }
 
+    .modal-label {
+        color: #c9d1d9;
+        margin-top: 1;
+    }
+
     .modal-help {
-        color: $text-muted;
+        color: #8b949e;
         margin-bottom: 1;
     }
 
@@ -399,7 +497,9 @@ class AutoGPUApp(App[None]):
         else:
             self.client = AutoDLClient(token=self.cfg.token)
 
+        self.active_step: StepId = "step-instances"
         self.regions: list[Region] = []
+        self.locked_regions: list[str] = []
         self.gpu_options: list[GpuStockOption] = []
         self.instances: list[Instance] = []
         self.machines: list[Machine] = []
@@ -414,154 +514,193 @@ class AutoGPUApp(App[None]):
         self._gpu_options_loaded_once: bool = False
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=True)
-        with Horizontal(id="status-bar"):
+        # 1. 顶部极简状态条
+        with Horizontal(id="top-bar"):
+            yield Static("◆ autodl", id="brand")
             yield Static("账号: 加载中...", id="status-account")
-            yield Static("试运行 DRY-RUN", id="status-mode", classes="mode-dry")
-            yield Static("状态: 待命", id="status-snipe")
+            yield Static("● DRY-RUN", id="status-mode", classes="mode-dry")
+            yield Static("待命", id="status-snipe")
 
-        with Horizontal(id="main-body"):
-            with Vertical(id="left-pane"):
-                yield Static("1. 我的容器实例 (/console/instance/list)", classes="section-title")
+        # 2. 步骤导航条
+        with Horizontal(id="step-nav"):
+            yield Button("1. 源实例", id="tab-1", classes="step-tab step-tab-active")
+            yield Button("2. 目标 GPU", id="tab-2", classes="step-tab")
+            yield Button("3. 抢卡监控", id="tab-3", classes="step-tab")
+            yield Static("未选择源实例", id="context-pill")
+
+        # 3. 单栏聚焦主视窗（每次专注当前步骤，空间充分）
+        with ContentSwitcher(initial="step-instances", id="stage"):
+            # ---- Step 1: 源实例 ----
+            with Vertical(id="step-instances", classes="pane"):
+                with Horizontal(classes="pane-header"):
+                    yield Static("选择要克隆的源实例（↑↓ 移动，Enter 进入选 GPU）", classes="pane-title")
+                    yield Button("刷新 (r)", id="btn-refresh", classes="inline-btn")
+                    yield Button("下一步: 选GPU →", id="btn-next-gpus", variant="primary", classes="inline-btn")
                 yield DataTable(id="instances-table", cursor_type="row")
-                yield Static(
-                    "请从上方选择要克隆的源实例（默认开启拷贝系统盘 + 数据盘）",
-                    id="selected-instance-box",
-                )
+                yield Static("请从上方选择一台容器实例...", id="instance-detail-strip")
 
-            with Vertical(id="right-pane"):
-                yield Static("2. 克隆与抢卡配置（系统盘必选）", classes="section-title")
-                with VerticalScroll(id="config-box"):
-                    with Horizontal(id="switch-row"):
+            # ---- Step 2: 大视窗 GPU 选择 + 克隆参数 ----
+            with Vertical(id="step-gpus", classes="pane"):
+                with Horizontal(id="gpu-summary-bar"):
+                    yield Static("已选目标 GPU: 不限（空格/点击多选）", id="gpu-selected-summary")
+                    yield Static("所在区: --", id="gpu-region-badge")
+                yield SelectionList[str](id="gpu-selector")
+                with Vertical(id="inline-settings"):
+                    with Horizontal(classes="settings-row"):
                         yield Switch(value=self.cfg.copy_data_disk, id="sw-copy-data")
-                        yield Label("同时拷贝数据盘", classes="switch-label")
+                        yield Label("拷贝数据盘(系统盘必选)", classes="cfg-label")
                         yield Switch(value=self.cfg.dry_run, id="sw-dry-run")
-                        yield Label("试运行(Dry-Run)", classes="switch-label")
+                        yield Label("试运行(Dry-Run)", classes="cfg-label")
                         yield Switch(value=self.cfg.keep_service_address, id="sw-keep-addr")
-                        yield Label("保留服务地址", classes="switch-label")
-
-                    with Horizontal(classes="form-row"):
-                        yield Label("目标地区列表:", classes="field-label")
-                        yield Input(
-                            value="",
-                            placeholder="选实例后自动填充同数据中心区，修改后按回车刷新可选GPU",
-                            id="inp-regions",
-                            classes="field-input",
-                        )
-
-                    with Horizontal(id="gpu-header-row"):
-                        yield Static(
-                            "目标 GPU（空格/点击多选，留空=不限）: 加载中...",
-                            id="gpu-selected-summary",
-                        )
-                        yield Button("刷新GPU选项 (g)", id="btn-gpu-refresh", classes="mini-btn")
-                        yield Button("清空已选", id="btn-gpu-clear", classes="mini-btn")
-
-                    yield SelectionList[str](id="gpu-selector")
-
-                    with Horizontal(classes="form-row"):
-                        yield Label("GPU 卡数:", classes="field-label")
+                        yield Label("保留服务地址", classes="cfg-label")
+                    with Horizontal(classes="settings-row"):
+                        yield Label("卡数", classes="cfg-label")
                         yield Input(
                             value=str(self.cfg.default_gpu_count),
                             id="inp-gpu-num",
-                            classes="field-input-sm",
+                            classes="cfg-input-xs",
                         )
-                        yield Label("最高单价¥/h:", classes="field-label-short")
+                        yield Label("最高¥/h", classes="cfg-label")
                         yield Input(
                             value="" if self.cfg.default_max_price is None else str(self.cfg.default_max_price),
                             placeholder="不限",
                             id="inp-max-price",
-                            classes="field-input-sm",
+                            classes="cfg-input-sm",
                         )
-                        yield Label("数据盘扩容GB:", classes="field-label-short")
-                        yield Input(
-                            value="0",
-                            id="inp-expand-gb",
-                            classes="field-input-sm",
-                        )
-
-                    with Horizontal(classes="form-row"):
-                        yield Label("轮询间隔(秒):", classes="field-label")
+                        yield Label("扩容盘GB", classes="cfg-label")
+                        yield Input(value="0", id="inp-expand-gb", classes="cfg-input-xs")
+                        yield Label("间隔(秒)", classes="cfg-label")
                         yield Input(
                             value=str(int(self.cfg.default_poll_interval)),
                             id="inp-interval",
-                            classes="field-input-sm",
+                            classes="cfg-input-xs",
                         )
-                        yield Label("新实例名称:", classes="field-label-short")
-                        yield Input(
-                            value="",
-                            placeholder="可选备注名（留空默认）",
-                            id="inp-new-name",
-                            classes="field-input",
-                        )
+                        yield Label("备注名", classes="cfg-label")
+                        yield Input(value="", placeholder="可选", id="inp-new-name", classes="cfg-input-md")
+                    with Horizontal(classes="settings-row"):
+                        yield Button("刷新GPU列表 (g)", id="btn-gpu-refresh", classes="inline-btn")
+                        yield Button("清空已选", id="btn-gpu-clear", classes="inline-btn")
+                        yield Button("查可用机台 (m)", id="btn-query-from-2", variant="primary", classes="inline-btn")
+                        yield Button("直接开始抢卡 (s)", id="btn-snipe-from-2", variant="success", classes="inline-btn")
 
-                with Horizontal(id="action-row"):
-                    yield Button("刷新实例 (r)", id="btn-refresh", variant="default")
-                    yield Button("查可用GPU (m)", id="btn-query", variant="primary")
-                    yield Button("立即克隆选中 (c)", id="btn-clone-now", variant="warning")
-                    yield Button("开始自动抢卡 (s)", id="btn-snipe", variant="success")
-                    yield Button("Token (t)", id="btn-token", variant="default")
-
-                yield Static("3. 当前可用 GPU 机器（按单价从低到高排序）", classes="section-title")
+            # ---- Step 3: 实时机台与流式日志 ----
+            with Vertical(id="step-monitor", classes="pane"):
+                with Horizontal(id="monitor-actions"):
+                    yield Button("查可用GPU (m)", id="btn-query", variant="primary", classes="inline-btn")
+                    yield Button("立即克隆选中 (c)", id="btn-clone-now", variant="warning", classes="inline-btn")
+                    yield Button("开始自动抢卡 (s)", id="btn-snipe", variant="success", classes="inline-btn")
+                    yield Button("← 修改GPU", id="btn-back-gpus", classes="inline-btn")
+                    yield Button("Token (t)", id="btn-token", classes="inline-btn")
                 yield DataTable(id="machines-table", cursor_type="row")
-
-                yield Static("4. 运行日志", classes="section-title")
+                yield Static("▸ 实时活动流", id="log-header")
                 yield RichLog(id="log-box", highlight=True, markup=True)
 
-        yield Footer()
+        # 4. 底部 Claude Code / Codex 风格命令输入栏
+        with Horizontal(id="prompt-wrap"):
+            yield Static("❯", id="prompt-glyph")
+            yield Input(
+                placeholder="输入斜杠命令（/help /snipe /live /dry /price 2.5 /num 1 /token）或直接按快捷键",
+                id="cmd-input",
+            )
+
+        yield Static(
+            "1-3 切步骤 │ ↑↓ 移动 │ Space 勾选GPU │ Enter 下一步 │ m 查机台 │ s 抢卡 │ c 克隆 │ d 切Dry/Live │ / 命令 │ t Token │ q 退出",
+            id="hint-bar",
+        )
 
     def on_mount(self) -> None:
         inst_table = self.query_one("#instances-table", DataTable)
-        inst_table.add_columns("实例名", "状态", "原GPU", "地区", "节点余卡", "扩容盘")
+        inst_table.add_columns("实例名", "状态", "原GPU配置", "所在地区", "原节点余卡", "数据盘扩容", "UUID")
 
         mach_table = self.query_one("#machines-table", DataTable)
         mach_table.add_columns(
-            "GPU型号", "空闲/总", "单价(¥/h)", "地区", "可用盘", "CUDA", "CPU/内存", "节点"
+            "GPU型号", "空闲/总", "单价(¥/h)", "地区", "可用盘", "CUDA", "CPU/内存", "机器节点"
         )
 
         self._refresh_mode_badge()
         if self.demo:
-            self._log("[bold cyan]已启动离线演示模式（--demo），所有操作均为本地模拟，不会访问真实账户。[/]")
+            self._log("[cyan]●[/] 离线演示模式已就绪（--demo），不会触碰真实账号。")
         elif not self.cfg.token:
-            self._log("[yellow]尚未检测到 AutoDL Token，请点击右上角 Token (t) 按钮配置浏览器登录凭证。[/]")
+            self._log("[yellow]⚠[/] 尚未配置 AutoDL Token，请按 [bold]t[/] 或输入 [bold]/token[/]。")
 
+        self.query_one("#instances-table", DataTable).focus()
         self.run_worker(self._initial_load(), exclusive=False)
 
     async def on_unmount(self) -> None:
         self._stop_snipe_task(update_ui=False)
         await self.client.close()
 
+    # ---- 步骤切换与状态刷新 ----
+
+    def _switch_step(self, step: StepId) -> None:
+        self.active_step = step
+        self.query_one("#stage", ContentSwitcher).current = step
+
+        tab_map: dict[StepId, str] = {
+            "step-instances": "tab-1",
+            "step-gpus": "tab-2",
+            "step-monitor": "tab-3",
+        }
+        for s_id, t_id in tab_map.items():
+            btn = self.query_one(f"#{t_id}", Button)
+            btn.set_class(s_id == step, "step-tab-active")
+
+        if step == "step-instances":
+            self.query_one("#instances-table", DataTable).focus()
+        elif step == "step-gpus":
+            self.query_one("#gpu-selector", SelectionList).focus()
+        elif step == "step-monitor":
+            self.query_one("#machines-table", DataTable).focus()
+
     def _log(self, message: str) -> None:
-        log = self.query_one("#log-box", RichLog)
-        log.write(f"[dim]{_now_str()}[/] {message}")
+        try:
+            log = self.query_one("#log-box", RichLog)
+            log.write(f"[dim]{_now_str()}[/] {message}")
+        except Exception:
+            pass
 
     def _refresh_mode_badge(self) -> None:
         dry_run = self.query_one("#sw-dry-run", Switch).value
         badge = self.query_one("#status-mode", Static)
         badge.remove_class("mode-dry", "mode-live")
         if dry_run:
-            badge.update("试运行 DRY-RUN（不真实扣费）")
+            badge.update("● DRY-RUN 试运行")
             badge.add_class("mode-dry")
         else:
-            badge.update("真实下单 LIVE（命中即克隆扣费）")
+            badge.update("● LIVE 真实下单")
             badge.add_class("mode-live")
 
     def _refresh_account_bar(self) -> None:
         bal_text = f"¥{self.balance:.2f}" if self.balance is not None else "--"
         mode_tag = " [DEMO]" if self.demo else ""
         self.query_one("#status-account", Static).update(
-            f"账号: {self.user_name}{mode_tag}   |   余额: {bal_text}"
+            f"{self.user_name}{mode_tag}  │  余额 {bal_text}"
         )
 
+    def _refresh_context_pill(self) -> None:
+        inst = self.selected_instance
+        pill = self.query_one("#context-pill", Static)
+        if inst is None:
+            pill.update("未选择源实例")
+            return
+        copy_txt = "系统盘+数据盘" if self.query_one("#sw-copy-data", Switch).value else "仅系统盘"
+        selected_gpus = [str(v) for v in self.query_one("#gpu-selector", SelectionList).selected]
+        gpu_txt = ", ".join(selected_gpus) if selected_gpus else "不限GPU"
+        pill.update(f"{inst.display_name} · {inst.region_name} · {copy_txt} · {gpu_txt}")
+
     def _set_snipe_status(self, text: str) -> None:
-        self.query_one("#status-snipe", Static).update(f"状态: {text}")
+        try:
+            self.query_one("#status-snipe", Static).update(text)
+        except Exception:
+            pass
+
+    # ---- 数据加载 ----
 
     async def _initial_load(self) -> None:
         try:
             self.regions = await self.client.get_regions()
-            self._log(f"已加载 {len(self.regions)} 个可用区元数据。")
         except Exception as exc:
-            self._log(f"[yellow]拉取可用区列表失败（不影响手动输入）: {exc}[/]")
+            self._log(f"[yellow]⚠[/] 拉取可用区元数据失败: {exc}")
 
         if not self.demo and not self.cfg.token:
             self.action_open_token_modal()
@@ -570,7 +709,7 @@ class AutoGPUApp(App[None]):
         await self._load_account_and_instances()
 
     async def _load_account_and_instances(self) -> None:
-        self._log("正在拉取账号余额与容器实例列表...")
+        self._log("▸ 正在拉取账号余额与容器实例列表...")
         try:
             user_name, balance, instances = await asyncio.gather(
                 self.client.get_user_name(),
@@ -582,29 +721,32 @@ class AutoGPUApp(App[None]):
             self.instances = instances
             self._refresh_account_bar()
             self._render_instances_table()
-            self._log(f"[green]加载完成：共 {len(instances)} 个实例，余额 ¥{balance:.2f}。[/]")
+            self._log(f"[green]✓[/] 已加载 {len(instances)} 个实例，账户余额 ¥{balance:.2f}。")
             if instances:
                 await self._select_instance(instances[0])
         except AuthError as exc:
-            self._log(f"[bold red]{exc}[/]")
+            self._log(f"[bold red]✗[/] {exc}")
             self.user_name = "Token无效/过期"
             self._refresh_account_bar()
         except Exception as exc:
-            self._log(f"[red]加载实例列表失败: {exc}[/]")
+            self._log(f"[red]✗[/] 加载实例列表失败: {exc}")
 
     def _render_instances_table(self) -> None:
         table = self.query_one("#instances-table", DataTable)
         table.clear()
         for inst in self.instances:
-            idle_str = "-" if inst.gpu_idle_num is None else f"{inst.gpu_idle_num}卡"
-            disk_str = f"+{inst.expand_data_disk_gb}G" if inst.expand_data_disk_gb > 0 else "默认"
+            idle_str = "-" if inst.gpu_idle_num is None else (
+                "无卡 (0)" if inst.gpu_idle_num == 0 else f"{inst.gpu_idle_num} 卡空闲"
+            )
+            disk_str = f"+{inst.expand_data_disk_gb} GB" if inst.expand_data_disk_gb > 0 else "默认"
             table.add_row(
                 inst.display_name,
                 inst.status_label,
-                f"{inst.gpu_name}×{inst.req_gpu_amount}",
+                f"{inst.gpu_name} × {inst.req_gpu_amount}",
                 f"{inst.region_name}",
                 idle_str,
                 disk_str,
+                inst.uuid,
                 key=inst.uuid,
             )
 
@@ -618,7 +760,7 @@ class AutoGPUApp(App[None]):
                 m.gpu_name,
                 f"{m.gpu_idle_num}/{m.gpu_all_num}",
                 f"¥{m.price_per_gpu_hour:.2f}",
-                f"{m.region_name}({m.region_sign})",
+                f"{m.region_name} ({m.region_sign})",
                 f"{m.available_data_disk_gb}G" if m.available_data_disk_gb else "-",
                 m.highest_cuda_version or "-",
                 f"{m.cpu_per_gpu}C/{m.memory_per_gpu_gb}G" if m.cpu_per_gpu else "-",
@@ -627,7 +769,7 @@ class AutoGPUApp(App[None]):
             )
 
     def _peer_regions_for(self, region_sign: str) -> list[str]:
-        """找到与源实例同 data_center 且支持克隆的区域列表（与 AutoDL 克隆规则一致）。"""
+        """自动定位源实例当前所在数据中心（AutoDL 克隆默认限定在当前区/同数据中心）。"""
         if not region_sign:
             return []
         target_dc = ""
@@ -647,28 +789,48 @@ class AutoGPUApp(App[None]):
     async def _select_instance(self, inst: Instance) -> None:
         self.selected_instance = inst
         self.selected_snapshot = None
+        self.locked_regions = self._peer_regions_for(inst.region_sign)
 
-        # 自动填充同数据中心可克隆地区 & 源实例数据盘扩容大小 & GPU 卡数
-        peer_regions = self._peer_regions_for(inst.region_sign)
-        self.query_one("#inp-regions", Input).value = ", ".join(peer_regions)
         self.query_one("#inp-expand-gb", Input).value = str(inst.expand_data_disk_gb)
         self.query_one("#inp-gpu-num", Input).value = str(max(1, inst.req_gpu_amount))
+        self.query_one("#gpu-region-badge", Static).update(
+            f"当前区(自动锁定): {inst.region_name}"
+        )
 
-        self._update_selected_instance_card("正在读取镜像快照信息...")
+        self._update_instance_strip("正在读取镜像快照...")
+        self._refresh_context_pill()
         await asyncio.gather(
             self._load_snapshot_for(inst),
-            self._load_gpu_options(peer_regions),
+            self._load_gpu_options(self.locked_regions),
         )
 
     async def _load_snapshot_for(self, inst: Instance) -> None:
         try:
             snap = await self.client.get_instance_snapshot(inst.uuid)
-            # 防止快速切换时竞态覆盖
             if self.selected_instance and self.selected_instance.uuid == inst.uuid:
                 self.selected_snapshot = snap
-                self._update_selected_instance_card()
+                self._update_instance_strip()
         except Exception as exc:
-            self._update_selected_instance_card(f"快照读取失败（仍可尝试克隆）: {exc}")
+            self._update_instance_strip(f"快照读取失败（仍可克隆）: {exc}")
+
+    def _update_instance_strip(self, extra: str = "") -> None:
+        strip = self.query_one("#instance-detail-strip", Static)
+        inst = self.selected_instance
+        if inst is None:
+            strip.update("请从上方选择一台容器实例...")
+            return
+        if extra:
+            meta = extra
+        elif self.selected_snapshot:
+            img = self.selected_snapshot.base_image_uuid or self.selected_snapshot.image_type or "私有镜像"
+            meta = f"镜像 {img}  │  CUDA {self.selected_snapshot.image_cuda or '-'}"
+        else:
+            meta = ""
+        strip.update(
+            f"[bold]{inst.display_name}[/]  │  {inst.region_name}  │  "
+            f"原配置 {inst.gpu_name}×{inst.req_gpu_amount}  │  数据盘扩容 {inst.expand_data_disk_gb}GB"
+            + (f"  │  {meta}" if meta else "")
+        )
 
     def _update_gpu_summary(self) -> None:
         selector = self.query_one("#gpu-selector", SelectionList)
@@ -677,14 +839,11 @@ class AutoGPUApp(App[None]):
         if selected:
             summary.update(f"已选目标 GPU ({len(selected)}): {', '.join(selected)}")
         else:
-            summary.update("已选目标 GPU: 不限（点击下方复选框可多选具体型号）")
+            summary.update("已选目标 GPU: 不限（按 Space / 点击复选框勾选具体型号）")
+        self._refresh_context_pill()
 
     async def _load_gpu_options(self, region_sign_list: list[str] | None = None) -> None:
-        regions = (
-            region_sign_list
-            if region_sign_list is not None
-            else _parse_csv(self.query_one("#inp-regions", Input).value)
-        )
+        regions = region_sign_list if region_sign_list is not None else self.locked_regions
         selector = self.query_one("#gpu-selector", SelectionList)
         previous_selected = (
             [str(v) for v in selector.selected]
@@ -694,11 +853,10 @@ class AutoGPUApp(App[None]):
         try:
             options = await self.client.get_region_gpu_options(regions)
         except Exception as exc:
-            self._log(f"[yellow]拉取地区可用 GPU 选项失败: {exc}[/]")
+            self._log(f"[yellow]⚠[/] 拉取当前区可选 GPU 失败: {exc}")
             self._update_gpu_summary()
             return
 
-        # 若用户之前勾选的卡型暂未出现在列表中，补一条 (0/0) 以便保留勾选状态
         existing_names = {opt.gpu_name for opt in options}
         for prev in previous_selected:
             if prev and prev not in existing_names:
@@ -717,42 +875,25 @@ class AutoGPUApp(App[None]):
             ]
         )
         self._update_gpu_summary()
-        self._log(
-            f"[green]已获取当前地区 {len(options)} 种可选 GPU 型号"
-            f"（地区: {', '.join(regions) or '全部'}）。[/]"
+        region_label = (
+            self.selected_instance.region_name
+            if self.selected_instance
+            else (", ".join(regions) or "当前区")
         )
+        self._log(f"[green]✓[/] 已获取 {region_label} 共 {len(options)} 种可选 GPU 型号。")
 
-    def _update_selected_instance_card(self, extra: str = "") -> None:
-        box = self.query_one("#selected-instance-box", Static)
-        inst = self.selected_instance
-        if inst is None:
-            box.update("尚未选择源实例")
-            return
-        snap = self.selected_snapshot
-        img_line = ""
-        if extra:
-            img_line = extra
-        elif snap:
-            img_name = snap.base_image_uuid or snap.image_type or "私有/自定义镜像"
-            img_line = f"镜像: {img_name}  |  CUDA: {snap.image_cuda or '-'}  |  架构: {snap.cpu_arch or '-'}"
-        idle_str = "无卡(0)" if inst.gpu_idle_num == 0 else (
-            f"{inst.gpu_idle_num}张空闲" if inst.gpu_idle_num is not None else "未知"
-        )
-        box.update(
-            f"[bold]已选源实例:[/] {inst.display_name}  [dim]({inst.uuid})[/]\n"
-            f"原配置: {inst.gpu_name} × {inst.req_gpu_amount}  |  地区: {inst.region_name} ({inst.region_sign})  |  原节点余卡: {idle_str}\n"
-            f"数据盘扩容: {inst.expand_data_disk_gb} GB  |  克隆策略: 系统盘 + {'数据盘' if self.query_one('#sw-copy-data', Switch).value else '仅系统盘'}\n"
-            f"{img_line}"
-        )
+    # ---- 读取配置与执行查卡/克隆 ----
 
     def _read_clone_options(self) -> CloneOptions:
         if self.selected_instance is None:
-            raise ValueError("请先在左侧列表选择一个要克隆的源实例。")
+            raise ValueError("请先在 [1. 源实例] 选择要克隆的容器实例。")
 
         gpu_types = [
             str(v) for v in self.query_one("#gpu-selector", SelectionList).selected
         ]
-        regions = _parse_csv(self.query_one("#inp-regions", Input).value)
+        regions = list(self.locked_regions) or (
+            [self.selected_instance.region_sign] if self.selected_instance.region_sign else []
+        )
 
         try:
             gpu_num = int(self.query_one("#inp-gpu-num", Input).value.strip() or "1")
@@ -769,7 +910,7 @@ class AutoGPUApp(App[None]):
                 if max_price <= 0:
                     raise ValueError
             except ValueError:
-                raise ValueError("最高单价必须是大于 0 的数字（单位：元/卡·小时）。")
+                raise ValueError("最高单价必须是大于 0 的数字（¥/卡·小时）。")
 
         try:
             expand_gb = int(self.query_one("#inp-expand-gb", Input).value.strip() or "0")
@@ -791,7 +932,6 @@ class AutoGPUApp(App[None]):
         dry_run = self.query_one("#sw-dry-run", Switch).value
         new_name = self.query_one("#inp-new-name", Input).value.strip()
 
-        # 持久化用户常用偏好
         self.cfg.default_gpu_types = gpu_types
         self.cfg.default_gpu_count = gpu_num
         self.cfg.default_max_price = max_price
@@ -846,15 +986,15 @@ class AutoGPUApp(App[None]):
 
     async def _execute_clone(self, options: CloneOptions, machine: Machine) -> bool:
         self._log(
-            f"[bold yellow]正在发起克隆[/]: {options.source_instance.display_name} -> "
-            f"{machine.gpu_name} × {options.req_gpu_amount} @ {machine.machine_alias} "
+            f"[bold yellow]▸ 发起克隆[/] {options.source_instance.display_name} → "
+            f"{machine.gpu_name}×{options.req_gpu_amount} @ {machine.machine_alias} "
             f"(¥{machine.price_per_gpu_hour:.2f}/h, 拷贝数据盘={options.copy_data_disk})"
         )
         result = await self.client.clone_instance_payg(options, machine)
         if result.dry_run:
-            self._log(f"[bold cyan]{result.message}[/]")
+            self._log(f"[bold cyan]✓[/] {result.message}")
             payload_preview = json.dumps(result.payload, ensure_ascii=False)
-            self._log(f"[dim]Dry-Run Payload: {payload_preview}[/]")
+            self._log(f"[dim]  payload: {payload_preview}[/]")
             await notify_all(
                 "AutoGPU 试运行命中目标卡",
                 f"{machine.gpu_name} @ {machine.machine_alias} ¥{machine.price_per_gpu_hour:.2f}/h",
@@ -862,20 +1002,19 @@ class AutoGPUApp(App[None]):
             )
             return True
 
-        self._log(f"[bold green]{result.message}[/]")
+        self._log(f"[bold green]✓[/] {result.message}")
         await notify_all(
             "AutoGPU 克隆抢卡成功！",
-            f"已将 {options.source_instance.display_name} 克隆至 {machine.gpu_name} ({machine.machine_alias})，UUID: {result.new_instance_uuid}",
+            f"已将 {options.source_instance.display_name} 克隆至 {machine.gpu_name} ({machine.machine_alias})",
             self.cfg.webhook_url,
         )
 
-        # 轮询确认实例已落库（与 AutoDL 前端 checkExist 逻辑一致）
         if result.new_instance_uuid:
-            self._log("正在等待 AutoDL 确认新实例创建完成...")
+            self._log("▸ 等待 AutoDL 确认新实例落库...")
             for _ in range(30):
                 try:
                     if await self.client.check_instance_exist(result.new_instance_uuid):
-                        self._log("[bold green]✓ 新实例已出现在控制台！正在刷新实例列表...[/]")
+                        self._log("[bold green]✓[/] 新实例已就绪！正在刷新实例列表...")
                         await self._load_account_and_instances()
                         break
                 except Exception:
@@ -898,60 +1037,57 @@ class AutoGPUApp(App[None]):
 
     async def _snipe_loop(self, options: CloneOptions) -> None:
         self._snipe_round = 0
-        mode_label = "DRY-RUN 试运行" if options.dry_run else "LIVE 真实自动克隆"
+        mode_label = "DRY-RUN" if options.dry_run else "LIVE"
         self._log(
-            f"[bold green]>>> 开始自动蹲守抢卡 ({mode_label})[/] | "
-            f"源实例: {options.source_instance.display_name} | "
-            f"目标GPU: {', '.join(options.gpu_types) or '不限'} | "
-            f"地区: {', '.join(options.region_sign_list) or '全部'} | "
-            f"卡数: {options.req_gpu_amount} | "
-            f"最高单价: {f'¥{options.max_price_per_gpu:.2f}/h' if options.max_price_per_gpu else '不限'} | "
+            f"[bold green]● 启动自动抢卡 ({mode_label})[/]  "
+            f"源: {options.source_instance.display_name} ({options.source_instance.region_name}) │ "
+            f"GPU: {', '.join(options.gpu_types) or '不限'} × {options.req_gpu_amount} │ "
+            f"最高价: {f'¥{options.max_price_per_gpu:.2f}/h' if options.max_price_per_gpu else '不限'} │ "
             f"拷贝数据盘: {'是' if options.copy_data_disk else '否'}"
         )
         try:
             while True:
                 self._snipe_round += 1
-                self._set_snipe_status(f"监控中 · 第 {self._snipe_round} 轮")
+                self._set_snipe_status(f"抢卡中 #{self._snipe_round}")
                 try:
                     matched = await self._query_matching_machines(options)
                 except AuthError as exc:
-                    self._log(f"[bold red]认证失效，自动停止抢卡: {exc}[/]")
+                    self._log(f"[bold red]✗ 登录失效，自动停止:[/] {exc}")
                     await notify_all("AutoGPU 登录失效", str(exc), self.cfg.webhook_url)
                     break
                 except RateLimitOrCaptchaError as exc:
-                    self._log(f"[bold red]触发限流/验证码，自动暂停抢卡: {exc}[/]")
-                    await notify_all("AutoGPU 触发验证码/风控", str(exc), self.cfg.webhook_url)
+                    self._log(f"[bold red]⚠ 触发限流/验证码，自动暂停:[/] {exc}")
+                    await notify_all("AutoGPU 触发风控/验证", str(exc), self.cfg.webhook_url)
                     break
                 except APIError as exc:
-                    self._log(f"[yellow]第 {self._snipe_round} 轮查询失败（稍后重试）: {exc}[/]")
+                    self._log(f"[yellow]⚠[/] 第 {self._snipe_round} 轮查询失败（稍后重试）: {exc}")
                     matched = []
 
                 if matched:
                     best = matched[0]
                     self._log(
-                        f"[bold green]第 {self._snipe_round} 轮命中 {len(matched)} 台机器！[/] "
-                        f"最优: {best.gpu_name} ({best.gpu_idle_num}/{best.gpu_all_num}) "
+                        f"[bold green]✓ 第 {self._snipe_round} 轮命中 {len(matched)} 台[/] → "
+                        f"{best.gpu_name} ({best.gpu_idle_num}/{best.gpu_all_num}) "
                         f"¥{best.price_per_gpu_hour:.2f}/h @ {best.machine_alias}"
                     )
                     try:
                         await self._execute_clone(options, best)
-                        self._log("[bold green]任务已完成，自动停止监控（防止重复扣费）。[/]")
+                        self._log("[bold green]● 任务完成，已自动停止监控（防止重复扣费）。[/]")
                         break
                     except (AuthError, RateLimitOrCaptchaError) as exc:
-                        self._log(f"[bold red]克隆时触发风控/认证错误，自动停止: {exc}[/]")
+                        self._log(f"[bold red]⚠ 克隆触发风控/认证错误，已停止:[/] {exc}")
                         await notify_all("AutoGPU 需要人工介入", str(exc), self.cfg.webhook_url)
                         break
                     except APIError as exc:
-                        self._log(f"[yellow]提交克隆失败（可能已被他人抢走），继续蹲守: {exc}[/]")
+                        self._log(f"[yellow]⚠[/] 下单失败（可能已被抢走），继续蹲守: {exc}")
                 else:
-                    self._log(f"第 {self._snipe_round} 轮：暂无符合条件的空闲 GPU。")
+                    self._log(f"[dim]· 第 {self._snipe_round} 轮：暂无符合条件的空闲 GPU[/]")
 
-                # 加入随机抖动，降低固定周期请求特征
                 jitter = random.uniform(0.85, 1.25)
                 sleep_sec = max(MIN_POLL_INTERVAL, options.poll_interval_sec * jitter)
                 await asyncio.sleep(sleep_sec)
         except asyncio.CancelledError:
-            self._log("[yellow]已手动停止自动抢卡监控。[/]")
+            self._log("[yellow]● 已手动停止自动抢卡。[/]")
         finally:
             self._snipe_task = None
             try:
@@ -962,7 +1098,94 @@ class AutoGPUApp(App[None]):
             except Exception:
                 pass
 
-    # ---- 事件与快捷键处理 ----
+    # ---- 斜杠命令解析（Claude Code / Codex 风格） ----
+
+    async def _handle_slash_command(self, raw: str) -> None:
+        text = raw.strip()
+        if not text:
+            return
+        parts = text.split()
+        cmd = parts[0].lower()
+        args = parts[1:]
+
+        if cmd in ("/help", "/h", "help"):
+            self._switch_step("step-monitor")
+            self._log(
+                "[bold cyan]可用命令：[/]\n"
+                "  /1  /2  /3          切换步骤（源实例 / 目标GPU / 抢卡监控）\n"
+                "  /live  /dry         切换真实下单 / 试运行模式\n"
+                "  /disk on|off        开关同时拷贝数据盘\n"
+                "  /price <元|none>    设置最高单价，如 /price 2.5 或 /price none\n"
+                "  /num <1-8>          设置 GPU 卡数\n"
+                "  /interval <秒>      设置轮询间隔（最低 5 秒）\n"
+                "  /name <备注>        设置新实例名称\n"
+                "  /query              立即查询当前可用 GPU 机台\n"
+                "  /snipe  /stop       开始 / 停止自动抢卡\n"
+                "  /refresh            刷新实例与当前区 GPU 选项\n"
+                "  /token              配置 AutoDL Token 与 Webhook\n"
+                "  /quit               退出程序"
+            )
+        elif cmd == "/1":
+            self._switch_step("step-instances")
+        elif cmd == "/2":
+            self._switch_step("step-gpus")
+        elif cmd == "/3":
+            self._switch_step("step-monitor")
+        elif cmd == "/live":
+            self.query_one("#sw-dry-run", Switch).value = False
+            self._refresh_mode_badge()
+            self._log("[bold red]● 已切换为 LIVE 真实下单模式（请确认目标 GPU 与最高单价）。[/]")
+        elif cmd == "/dry":
+            self.query_one("#sw-dry-run", Switch).value = True
+            self._refresh_mode_badge()
+            self._log("[yellow]● 已切换为 DRY-RUN 试运行模式。[/]")
+        elif cmd == "/disk":
+            val = args[0].lower() if args else "toggle"
+            sw = self.query_one("#sw-copy-data", Switch)
+            if val in ("on", "true", "1"):
+                sw.value = True
+            elif val in ("off", "false", "0"):
+                sw.value = False
+            else:
+                sw.value = not sw.value
+            self._refresh_context_pill()
+            self._log(f"● 同时拷贝数据盘已设为: {'开启' if sw.value else '关闭'}")
+        elif cmd == "/price":
+            inp = self.query_one("#inp-max-price", Input)
+            if not args or args[0].lower() in ("none", "clear", "0", "不限"):
+                inp.value = ""
+                self._log("● 最高单价已设为：不限")
+            else:
+                inp.value = args[0]
+                self._log(f"● 最高单价已设为：¥{args[0]}/h")
+        elif cmd == "/num" and args:
+            self.query_one("#inp-gpu-num", Input).value = args[0]
+            self._log(f"● 目标 GPU 卡数已设为：{args[0]}")
+        elif cmd == "/interval" and args:
+            self.query_one("#inp-interval", Input).value = args[0]
+            self._log(f"● 轮询间隔已设为：{args[0]} 秒")
+        elif cmd == "/name":
+            name = " ".join(args)
+            self.query_one("#inp-new-name", Input).value = name
+            self._log(f"● 新实例名称已设为：{name or '(默认)'}")
+        elif cmd == "/query":
+            self.action_query_machines()
+        elif cmd == "/snipe":
+            if self._snipe_task is None or self._snipe_task.done():
+                self.action_toggle_snipe()
+        elif cmd == "/stop":
+            self._stop_snipe_task()
+        elif cmd == "/refresh":
+            self.action_refresh_instances()
+        elif cmd == "/token":
+            self.action_open_token_modal()
+        elif cmd in ("/quit", "/q", "exit"):
+            self.exit()
+        else:
+            self._switch_step("step-monitor")
+            self._log(f"[yellow]⚠ 未知命令: {text}（输入 /help 查看全部命令）[/]")
+
+    # ---- 事件与快捷键 ----
 
     @on(Switch.Changed, "#sw-dry-run")
     def _on_dry_run_changed(self) -> None:
@@ -970,15 +1193,19 @@ class AutoGPUApp(App[None]):
 
     @on(Switch.Changed, "#sw-copy-data")
     def _on_copy_data_changed(self) -> None:
-        self._update_selected_instance_card()
+        self._refresh_context_pill()
 
     @on(SelectionList.SelectedChanged, "#gpu-selector")
     def _on_gpu_selection_changed(self) -> None:
         self._update_gpu_summary()
 
-    @on(Input.Submitted, "#inp-regions")
-    def _on_regions_submitted(self) -> None:
-        self.action_refresh_gpu_options()
+    @on(Input.Submitted, "#cmd-input")
+    async def _on_cmd_submitted(self, event: Input.Submitted) -> None:
+        val = event.value
+        event.input.value = ""
+        await self._handle_slash_command(val)
+        # 提交后焦点回到当前主视窗，方便继续按单键操作
+        self._switch_step(self.active_step)
 
     @on(DataTable.RowHighlighted, "#instances-table")
     def _on_instance_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -995,6 +1222,7 @@ class AutoGPUApp(App[None]):
         for inst in self.instances:
             if inst.uuid == row_key:
                 self.run_worker(self._select_instance(inst), exclusive=False)
+                self._switch_step("step-gpus")
                 break
 
     @on(DataTable.RowHighlighted, "#machines-table")
@@ -1016,21 +1244,63 @@ class AutoGPUApp(App[None]):
     @on(Button.Pressed)
     def _on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
-        if bid == "btn-refresh":
+        if bid == "tab-1":
+            self._switch_step("step-instances")
+        elif bid in ("tab-2", "btn-next-gpus", "btn-back-gpus"):
+            self._switch_step("step-gpus")
+        elif bid == "tab-3":
+            self._switch_step("step-monitor")
+        elif bid == "btn-refresh":
             self.action_refresh_instances()
         elif bid == "btn-gpu-refresh":
             self.action_refresh_gpu_options()
         elif bid == "btn-gpu-clear":
             self.query_one("#gpu-selector", SelectionList).deselect_all()
             self._update_gpu_summary()
-        elif bid == "btn-query":
+        elif bid in ("btn-query", "btn-query-from-2"):
             self.action_query_machines()
         elif bid == "btn-clone-now":
             self.action_clone_selected()
-        elif bid == "btn-snipe":
+        elif bid in ("btn-snipe", "btn-snipe-from-2"):
             self.action_toggle_snipe()
         elif bid == "btn-token":
             self.action_open_token_modal()
+
+    def action_goto_step_1(self) -> None:
+        self._switch_step("step-instances")
+
+    def action_goto_step_2(self) -> None:
+        self._switch_step("step-gpus")
+
+    def action_goto_step_3(self) -> None:
+        self._switch_step("step-monitor")
+
+    def action_focus_command(self) -> None:
+        inp = self.query_one("#cmd-input", Input)
+        inp.focus()
+        if not inp.value:
+            inp.value = "/"
+            inp.cursor_position = 1
+
+    def action_blur_command(self) -> None:
+        inp = self.query_one("#cmd-input", Input)
+        if inp.has_focus:
+            inp.value = ""
+            self._switch_step(self.active_step)
+
+    def action_toggle_dry_run(self) -> None:
+        sw = self.query_one("#sw-dry-run", Switch)
+        sw.value = not sw.value
+        self._refresh_mode_badge()
+        self._log(
+            f"● 当前模式已切换为: {'DRY-RUN 试运行' if sw.value else 'LIVE 真实下单'}"
+        )
+
+    def action_toggle_copy_disk(self) -> None:
+        sw = self.query_one("#sw-copy-data", Switch)
+        sw.value = not sw.value
+        self._refresh_context_pill()
+        self._log(f"● 同时拷贝数据盘: {'开启' if sw.value else '关闭'}")
 
     def action_refresh_instances(self) -> None:
         self.run_worker(self._load_account_and_instances(), exclusive=False)
@@ -1039,35 +1309,37 @@ class AutoGPUApp(App[None]):
         self.run_worker(self._load_gpu_options(), exclusive=False)
 
     def action_query_machines(self) -> None:
+        self._switch_step("step-monitor")
         try:
             options = self._read_clone_options()
         except ValueError as exc:
-            self._log(f"[red]参数校验失败: {exc}[/]")
+            self._log(f"[red]✗ 参数错误:[/] {exc}")
             return
 
         async def _run() -> None:
             self._log(
-                f"正在查询可用 GPU（地区: {', '.join(options.region_sign_list) or '全部'}，"
-                f"型号: {', '.join(options.gpu_types) or '不限'}，空闲≥{options.req_gpu_amount}卡）..."
+                f"▸ 查询可用 GPU（{options.source_instance.region_name} │ "
+                f"型号: {', '.join(options.gpu_types) or '不限'} │ 空闲≥{options.req_gpu_amount}卡）..."
             )
             try:
                 matched = await self._query_matching_machines(options)
-                self._log(f"[green]查询完成：找到 {len(matched)} 台符合条件的机器。[/]")
+                self._log(f"[green]✓[/] 找到 {len(matched)} 台符合条件的机器。")
             except Exception as exc:
-                self._log(f"[red]查询可用机器失败: {exc}[/]")
+                self._log(f"[red]✗ 查询失败:[/] {exc}")
 
         self.run_worker(_run(), exclusive=False)
 
     def action_clone_selected(self) -> None:
+        self._switch_step("step-monitor")
         try:
             options = self._read_clone_options()
         except ValueError as exc:
-            self._log(f"[red]参数校验失败: {exc}[/]")
+            self._log(f"[red]✗ 参数错误:[/] {exc}")
             return
 
         machine = self.selected_machine
         if machine is None:
-            self._log("[yellow]请先点击「查可用GPU (m)」并在机器列表中选中一台目标机器。[/]")
+            self._log("[yellow]⚠ 请先按 m 查询可用 GPU 并选中一台机器。[/]")
             return
 
         if options.dry_run:
@@ -1078,7 +1350,7 @@ class AutoGPUApp(App[None]):
             if confirmed:
                 self.run_worker(self._run_manual_clone(options, machine), exclusive=False)
             else:
-                self._log("已取消本次克隆。")
+                self._log("● 已取消克隆。")
 
         self.push_screen(ConfirmCloneModal(options, machine), _after_confirm)
 
@@ -1086,17 +1358,18 @@ class AutoGPUApp(App[None]):
         try:
             await self._execute_clone(options, machine)
         except Exception as exc:
-            self._log(f"[bold red]克隆失败: {exc}[/]")
+            self._log(f"[bold red]✗ 克隆失败:[/] {exc}")
 
     def action_toggle_snipe(self) -> None:
         if self._snipe_task is not None and not self._snipe_task.done():
             self._stop_snipe_task()
             return
 
+        self._switch_step("step-monitor")
         try:
             options = self._read_clone_options()
         except ValueError as exc:
-            self._log(f"[red]参数校验失败: {exc}[/]")
+            self._log(f"[red]✗ 参数错误:[/] {exc}")
             return
 
         btn = self.query_one("#btn-snipe", Button)
@@ -1114,7 +1387,7 @@ class AutoGPUApp(App[None]):
             if not self.demo:
                 save_config(self.cfg)
                 self.client.set_token(token)
-            self._log("[green]凭证配置已保存，正在重新连接 AutoDL...[/]")
+            self._log("[green]✓[/] 凭证已保存，正在重新连接 AutoDL...")
             self.run_worker(self._load_account_and_instances(), exclusive=False)
 
         self.push_screen(

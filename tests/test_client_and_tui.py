@@ -206,17 +206,23 @@ async def test_tui_demo_flow_query_and_dry_run_snipe() -> None:
     )
     app = AutoGPUApp(demo=True, client=DemoAutoDLClient(), config=cfg)
 
-    async with app.run_test(size=(140, 42)) as pilot:
+    async with app.run_test(size=(120, 38)) as pilot:
         await pilot.pause(0.4)
 
-        # 验证实例表已加载并自动选中第一个实例
+        # Step 1: 验证实例表已加载并自动选中第一个实例 & 自动锁定同数据中心所在区
+        assert app.active_step == "step-instances"
         inst_table = app.query_one("#instances-table", DataTable)
         assert inst_table.row_count == 2
         assert app.selected_instance is not None
         assert app.selected_instance.uuid == "inst-demo-4090-001"
-        assert app.query_one("#inp-regions", Input).value == "west-B, west-C"
+        assert app.locked_regions == ["west-B", "west-C"]
         assert app.query_one("#inp-expand-gb", Input).value == "50"
         assert app.query_one("#sw-copy-data", Switch).value is True
+
+        # 切换到 Step 2（目标 GPU 大视窗）
+        await pilot.press("2")
+        await pilot.pause(0.1)
+        assert app.active_step == "step-gpus"
 
         # 验证已动态抓取当前地区的 GPU 可选列表
         selector = app.query_one("#gpu-selector", SelectionList)
@@ -234,24 +240,29 @@ async def test_tui_demo_flow_query_and_dry_run_snipe() -> None:
         await pilot.pause(0.1)
         assert list(selector.selected) == ["RTX 4090D"]
 
-        # 查询可用 GPU 机器
-        await pilot.click("#btn-query")
+        # 测试 Claude Code / Codex 风格底部斜杠命令 /price 2.5
+        await app._handle_slash_command("/price 2.5")
+        assert app.query_one("#inp-max-price", Input).value == "2.5"
+
+        # 按 m 查询可用 GPU 机器并自动跳到 Step 3 监控页
+        await pilot.press("m")
         await pilot.pause(0.3)
+        assert app.active_step == "step-monitor"
         mach_table = app.query_one("#machines-table", DataTable)
         assert mach_table.row_count == 1
         assert app.selected_machine is not None
         assert app.selected_machine.gpu_name == "RTX 4090D"
 
-        # 开启自动抢卡（Dry-Run 模式下应立即命中并自动停止）
-        await pilot.click("#btn-snipe")
+        # 按 s 开启自动抢卡（Dry-Run 模式下应立即命中并自动停止）
+        await pilot.press("s")
         await pilot.pause(0.5)
         assert app._snipe_task is None
         assert str(app.query_one("#btn-snipe", Button).label) == "开始自动抢卡 (s)"
 
-        # 关闭 Dry-Run 后点击立即克隆，应弹出二次确认框
-        app.query_one("#sw-dry-run", Switch).value = False
-        await pilot.pause(0.1)
-        await pilot.click("#btn-clone-now")
+        # 通过斜杠命令 /live 切换真实下单，再按 c 应弹出二次确认框
+        await app._handle_slash_command("/live")
+        assert app.query_one("#sw-dry-run", Switch).value is False
+        await pilot.press("c")
         await pilot.pause(0.2)
         assert isinstance(app.screen, ConfirmCloneModal)
 
