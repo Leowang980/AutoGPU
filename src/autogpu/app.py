@@ -53,7 +53,7 @@ from autogpu.notifier import notify_all
 
 MIN_POLL_INTERVAL = 1.0
 StepId = Literal["step-instances", "step-gpus", "step-monitor"]
-_RICH_TAG_RE = re.compile(r"\[/?[a-zA-Z0-9_ #.-]+\]")
+_RICH_TAG_RE = re.compile(r"\[/?[a-zA-Z0-9_ #.-]*\]")
 
 
 def _now_str() -> str:

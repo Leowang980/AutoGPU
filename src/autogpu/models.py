@@ -286,7 +286,12 @@ class Machine:
             region_name=str(raw.get("region_name") or raw.get("region_sign") or ""),
             gpu_name=str(raw.get("gpu_name") or raw.get("gpu_alias_name") or "-"),
             gpu_idle_num=int(raw.get("gpu_idle_num") or 0),
-            gpu_all_num=int(raw.get("gpu_all_num") or raw.get("gpu_order_num") or 0),
+            gpu_all_num=int(
+                raw.get("gpu_number")
+                or raw.get("gpu_all_num")
+                or raw.get("gpu_order_num")
+                or 0
+            ),
             payg_price_milli=int(price),
             cpu_per_gpu=int(raw.get("cpu_per_gpu") or raw.get("vcpu_per_gpu") or 0),
             memory_per_gpu_gb=mem_gb,

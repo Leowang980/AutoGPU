@@ -342,36 +342,50 @@ class AutoDLClient:
         chip_corp: list[str] | None = None,
         cpu_arch: list[str] | None = None,
         page_index: int = 1,
-        page_size: int = 50,
+        page_size: int = 500,
     ) -> list[Machine]:
-        payload: dict[str, Any] = {
-            "charge_type": "payg",
-            "region_sign": "",
-            "region_sign_list": [r for r in (region_sign_list or []) if r],
-            "gpu_type_name": [g for g in (gpu_type_name or []) if g],
-            "machine_tag_name": [],
-            "gpu_idle_num": max(0, int(gpu_idle_num)),
-            "mount_net_disk": False,
-            "instance_disk_size_order": "",
-            "date_range": "",
-            "date_from": "",
-            "date_to": "",
-            "page_index": page_index,
-            "page_size": page_size,
-            "pay_price_order": "asc",
-            "gpu_idle_type": "",
-            "default_order": False,
-            "cpu_arch": [c for c in (cpu_arch or []) if c],
-            "chip_corp": [c for c in (chip_corp or []) if c],
-        }
-        res = await self._request_json(
-            "POST", "/api/v1/user/machine/list", json_body=payload
-        )
-        data = res.get("data") or {}
-        raw_list = data.get("list") if isinstance(data, dict) else data
-        if not isinstance(raw_list, list):
-            return []
-        return [Machine.from_api(item) for item in raw_list if isinstance(item, dict)]
+        """拉取所有匹配地区/卡型的机器（默认单页 500，若总数超出则自动翻页，避免漏掉后排可用机器）。"""
+        all_machines: list[Machine] = []
+        current_page = page_index
+        max_pages = 5
+
+        for _ in range(max_pages):
+            payload: dict[str, Any] = {
+                "charge_type": "payg",
+                "region_sign": "",
+                "region_sign_list": [r for r in (region_sign_list or []) if r],
+                "gpu_type_name": [g for g in (gpu_type_name or []) if g],
+                "machine_tag_name": [],
+                "gpu_idle_num": max(0, int(gpu_idle_num)),
+                "mount_net_disk": False,
+                "instance_disk_size_order": "",
+                "date_range": "",
+                "date_from": "",
+                "date_to": "",
+                "page_index": current_page,
+                "page_size": page_size,
+                "pay_price_order": "",
+                "gpu_idle_type": "",
+                "default_order": True,
+                "cpu_arch": [c for c in (cpu_arch or []) if c],
+                "chip_corp": [c for c in (chip_corp or []) if c],
+            }
+            res = await self._request_json(
+                "POST", "/api/v1/user/machine/list", json_body=payload
+            )
+            data = res.get("data") or {}
+            raw_list = data.get("list") if isinstance(data, dict) else data
+            if not isinstance(raw_list, list) or not raw_list:
+                break
+            all_machines.extend(
+                Machine.from_api(item) for item in raw_list if isinstance(item, dict)
+            )
+            total = int(data.get("result_total") or 0) if isinstance(data, dict) else 0
+            if len(all_machines) >= total or len(raw_list) < page_size:
+                break
+            current_page += 1
+
+        return all_machines
 
     async def clone_instance_payg(
         self,

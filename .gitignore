@@ -16,8 +16,9 @@ build/
 config.local.json
 *.local.json
 
-# OS / Editors
+# OS / Editors / Local screenshots
 .DS_Store
 .vscode/
 .idea/
 *.log
+截屏*.png

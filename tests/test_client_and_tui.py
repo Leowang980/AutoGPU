@@ -123,7 +123,7 @@ def test_machine_from_api_parses_real_autodl_disk_and_memory_fields() -> None:
             "region_name": "西北B区",
             "gpu_name": "RTX 5090 D",
             "gpu_idle_num": 1,
-            "gpu_all_num": 8,
+            "gpu_number": 8,
             "payg_price": 3280,
             "cpu_per_gpu": 16,
             "mem_per_gpu": 90 * BYTES_PER_GB,
@@ -134,10 +134,49 @@ def test_machine_from_api_parses_real_autodl_disk_and_memory_fields() -> None:
             "max_instance_num": 16,
         }
     )
+    assert m.gpu_all_num == 8
     assert m.memory_per_gpu_gb == 90
     assert m.free_data_disk_gb == 50
     assert m.available_data_disk_gb == 250
     assert m.total_data_disk_gb == 300
+
+
+@pytest.mark.asyncio
+async def test_list_machines_paginates_all_results() -> None:
+    pages_seen: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/user/machine/list":
+            body = json.loads(request.content.decode())
+            page = body["page_index"]
+            pages_seen.append(page)
+            if page == 1:
+                items = [
+                    {"machine_id": "m1", "gpu_name": "RTX 5090", "gpu_idle_num": 0, "gpu_number": 8, "payg_price": 3140},
+                    {"machine_id": "m2", "gpu_name": "RTX 5090", "gpu_idle_num": 0, "gpu_number": 8, "payg_price": 3140},
+                ]
+            else:
+                items = [
+                    {"machine_id": "m3", "gpu_name": "RTX 5090", "gpu_idle_num": 1, "gpu_number": 8, "payg_price": 3140, "on_line": 2, "max_data_disk_expand_size": 700 * BYTES_PER_GB},
+                ]
+            return httpx.Response(
+                200,
+                content=json.dumps(
+                    {"code": "Success", "data": {"result_total": 3, "list": items}}
+                ).encode(),
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    client = AutoDLClient(token="fake-token")
+    client._client = httpx.AsyncClient(
+        base_url="https://www.autodl.com", transport=transport
+    )
+    machines = await client.list_machines(region_sign_list=["west-B"], page_size=2)
+    assert pages_seen == [1, 2]
+    assert [m.machine_id for m in machines] == ["m1", "m2", "m3"]
+    assert machines[2].available_data_disk_gb == 700
+    await client.close()
 
 
 def test_filter_and_sort_machines() -> None:
