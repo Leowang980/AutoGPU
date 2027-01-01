@@ -1,0 +1,81 @@
+# AutoGPU — AutoDL 实例克隆与自动抢卡 TUI
+
+针对 AutoDL 控制台（`https://www.autodl.com/console/instance/list`）中「原节点无可用 GPU → 克隆实例（同时拷贝系统盘和数据盘）→ 选择可用 GPU」场景打造的终端图形界面（TUI）。
+
+## 核心功能
+
+- **查看实例列表**：直接列出你的 AutoDL 容器实例（状态、原 GPU、地区、原节点余卡、数据盘扩容大小）。
+- **一键复用源实例快照**：选中源实例后，自动拉取镜像快照信息、同数据中心可克隆地区列表与数据盘扩容大小。
+- **默认同时拷贝系统盘 + 数据盘**：完整构造 `POST /api/v1/order/instance/clone/payg` 所需的 `copy_data_disk_after_clone: true` 与 `expand_data_disk` 参数。
+- **双模式支持**：
+  - **手动即时克隆**：查询当前可用 GPU（按单价升序），选中机器后二次确认立即克隆。
+  - **自动蹲守抢卡**：按设定的 GPU 型号、地区、卡数、最高单价定时轮询（内置最低 5 秒间隔 + 随机抖动），命中即自动克隆并**立即停止**防止重复扣费。
+- **安全保护**：
+  - 默认开启 **试运行（Dry-Run）**，确认配置无误后再关闭试运行进入真实下单。
+  - 检测到登录失效（`AuthorizeFailed`）或限流/验证码风控时，**自动暂停**并触发终端响铃 + macOS 系统通知（支持可选飞书/钉钉 Webhook）。
+
+## 快速开始
+
+### 1. 安装全局命令 `autodl`
+
+在项目根目录执行：
+
+```bash
+uv tool install --editable .
+```
+
+安装完成后，在任意终端目录直接输入 `autodl` 即可启动：
+
+### 2. 先用离线演示模式体验界面（不触碰真实账号）
+
+```bash
+autodl --demo
+```
+
+### 3. 正式运行
+
+```bash
+autodl
+```
+
+首次运行会弹出 Token 配置窗（也可通过环境变量 `AUTODL_TOKEN` 传入）：
+
+1. 在浏览器登录 `https://www.autodl.com/console/instance/list`
+2. 按 `F12` 打开开发者工具 → `Network`，任选一个 `api/v1/` 请求，复制 Request Header 里的 `Authorization`（或在 `Console` 执行 `copy(localStorage.getItem('token'))`）
+3. 粘贴到 TUI 的 Token 弹窗中保存（仅保存在本地 `~/.config/autogpu/config.json`，文件权限 `0600`）。
+
+## 常用快捷键
+
+| 按键 | 功能 |
+| :--- | :--- |
+| `r` | 刷新实例列表与余额 |
+| `m` | 查询当前符合条件的可用 GPU 机器 |
+| `c` | 立即克隆到当前选中的机器 |
+| `s` | 开始 / 停止自动蹲守抢卡 |
+| `t` | 打开 Token 与通知 Webhook 配置窗 |
+| `q` | 退出程序 |
+
+## 项目结构
+
+```text
+AutoGPU/
+├── pyproject.toml              # 项目元数据、依赖与 autodl/autogpu 命令入口
+├── uv.lock                     # 依赖锁文件
+├── LICENSE                     # MIT 开源协议
+├── README.md                   # 使用说明
+├── src/autogpu/
+│   ├── __init__.py
+│   ├── __main__.py             # CLI 入口（autodl / autodl --demo）
+│   ├── app.py                  # Textual TUI 界面、弹窗与抢卡循环
+│   ├── client.py               # AutoDL 异步 API 客户端与克隆请求构造
+│   ├── config.py               # 本地配置与 Token 读写（~/.config/autogpu/config.json）
+│   ├── models.py               # 实例、快照、机器、区域与克隆参数模型
+│   └── notifier.py             # 终端响铃、macOS 桌面通知与 Webhook
+└── tests/
+    └── test_client_and_tui.py  # 单元测试与 TUI 端到端测试
+```
+
+## 注意事项
+
+- 轮询间隔建议保持在 `8~15` 秒以上，避免触发平台频率限制。
+- 真实下单（关闭 `试运行(Dry-Run)`）会直接创建按量付费（`payg`）实例并开始计费，请务必核对目标卡型与最高单价上限。
