@@ -22,7 +22,7 @@ def bytes_to_gb(value: int | float | None) -> int:
     if not value:
         return 0
     try:
-        return max(0, int(round(float(value) / BYTES_PER_GB)))
+        return max(0, int(float(value) // BYTES_PER_GB))
     except (TypeError, ValueError):
         return 0
 
@@ -74,6 +74,8 @@ class Instance:
     charge_type: str
     expand_data_disk_size: int  # bytes
     gpu_idle_num: int | None
+    free_data_disk_size: int = 0  # bytes (max_instance_disk_size)
+    data_disk_used_size: int = 0  # bytes (data_disk_used_size)
     private_image_uuid: str = ""
     reproduction_uuid: str = ""
     reproduction_id: int = 0
@@ -84,6 +86,13 @@ class Instance:
     @property
     def expand_data_disk_gb(self) -> int:
         return bytes_to_gb(self.expand_data_disk_size)
+
+    @property
+    def data_disk_used_gb(self) -> int:
+        if not self.data_disk_used_size:
+            return 0
+        # 向上取整 GB，确保目标盘一定装得下已用数据
+        return int((self.data_disk_used_size + BYTES_PER_GB - 1) // BYTES_PER_GB)
 
     @property
     def display_name(self) -> str:
@@ -131,6 +140,8 @@ class Instance:
             charge_type=str(raw.get("charge_type") or "payg"),
             expand_data_disk_size=int(raw.get("expand_data_disk_size") or 0),
             gpu_idle_num=int(idle_val) if idle_val is not None else None,
+            free_data_disk_size=int(raw.get("max_instance_disk_size") or 0),
+            data_disk_used_size=int(raw.get("data_disk_used_size") or 0),
             private_image_uuid=str(raw.get("private_image_uuid") or ""),
             reproduction_uuid=str(raw.get("reproduction_uuid") or ""),
             reproduction_id=int(raw.get("reproduction_id") or 0),
@@ -191,7 +202,7 @@ class Machine:
     payg_price_milli: int  # 1/1000 RMB per GPU per hour
     cpu_per_gpu: int
     memory_per_gpu_gb: int
-    available_data_disk_bytes: int
+    available_data_disk_bytes: int  # max_data_disk_expand_size (可扩容上限)
     highest_cuda_version: str
     driver_version: str
     chip_corp: str
@@ -199,6 +210,7 @@ class Machine:
     on_line: int
     binding_instance_num: int
     max_instance_num: int | None
+    free_data_disk_bytes: int = 0  # max_instance_disk_size (免费数据盘)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -206,8 +218,17 @@ class Machine:
         return milli_yuan_to_rmb(self.payg_price_milli)
 
     @property
+    def free_data_disk_gb(self) -> int:
+        return bytes_to_gb(self.free_data_disk_bytes)
+
+    @property
     def available_data_disk_gb(self) -> int:
+        """最大可扩容数据盘容量（GB，与 AutoDL 前端 Math.floor 一致）。"""
         return bytes_to_gb(self.available_data_disk_bytes)
+
+    @property
+    def total_data_disk_gb(self) -> int:
+        return self.free_data_disk_gb + self.available_data_disk_gb
 
     def is_available_for(self, req_gpu_amount: int) -> bool:
         """与 AutoDL 前端 ve() 校验逻辑保持一致。"""
@@ -230,16 +251,24 @@ class Machine:
         if price is None:
             price = raw.get("price") or 0
 
-        # 数据盘余量字段兼容
+        # 数据盘可扩容上限（AutoDL 真实字段为 max_data_disk_expand_size，单位字节）
         disk_bytes = (
-            raw.get("data_disk_available_size")
+            raw.get("max_data_disk_expand_size")
+            or raw.get("data_disk_available_size")
             or raw.get("available_data_disk_size")
             or raw.get("max_expand_data_disk_size")
             or 0
         )
-        # 内存字段（部分接口返回 MB 或 GB）
-        mem_raw = raw.get("memory_per_gpu") or raw.get("mem_per_gpu") or 0
-        mem_gb = int(mem_raw // 1024) if int(mem_raw) > 2048 else int(mem_raw)
+        free_disk_bytes = int(raw.get("max_instance_disk_size") or 0)
+
+        # 内存字段（AutoDL 真实字段 mem_per_gpu 为字节，兼容 MB/GB）
+        mem_raw = int(raw.get("mem_per_gpu") or raw.get("memory_per_gpu") or 0)
+        if mem_raw >= 1024 * 1024:
+            mem_gb = bytes_to_gb(mem_raw)
+        elif mem_raw > 2048:
+            mem_gb = mem_raw // 1024
+        else:
+            mem_gb = mem_raw
 
         max_inst = raw.get("max_instance_num")
         if max_inst is None:
@@ -269,6 +298,7 @@ class Machine:
             on_line=int(raw.get("on_line") or 0),
             binding_instance_num=int(raw.get("binding_instance_num") or 0),
             max_instance_num=int(max_inst) if max_inst is not None else None,
+            free_data_disk_bytes=free_disk_bytes,
             raw=raw,
         )
 

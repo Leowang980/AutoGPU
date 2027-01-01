@@ -72,10 +72,12 @@ def build_clone_payg_payload(
     expand_bytes = 0
     if options.copy_data_disk and options.expand_data_disk_gb > 0:
         requested = options.expand_data_disk_gb * BYTES_PER_GB
-        if machine.available_data_disk_bytes > 0:
-            expand_bytes = min(requested, machine.available_data_disk_bytes)
-        else:
-            expand_bytes = requested
+        if machine.available_data_disk_bytes < requested:
+            raise APIError(
+                f"目标机器 {machine.machine_alias} 可扩容数据盘不足："
+                f"需要 {options.expand_data_disk_gb}GB，仅可扩容 {machine.available_data_disk_gb}GB。"
+            )
+        expand_bytes = requested
 
     base_image_uuid = snap.base_image_uuid if snap else ""
     cg_app_uuid = snap.cg_application_uuid if snap else ""
@@ -118,9 +120,11 @@ def filter_and_sort_machines(
     req_gpu_amount: int = 1,
     gpu_types: list[str] | None = None,
     max_price_per_gpu: float | None = None,
+    min_expand_data_disk_gb: int = 0,
+    min_total_data_disk_gb: int = 0,
     exclude_machine_id: str = "",
 ) -> list[Machine]:
-    """根据可用性、卡型、价格上限过滤并按单价升序排序。"""
+    """根据可用性、卡型、价格上限与可扩容磁盘空间过滤并按单价升序排序。"""
     wanted_gpus = [g.strip().lower() for g in (gpu_types or []) if g.strip()]
     matched: list[Machine] = []
 
@@ -128,7 +132,6 @@ def filter_and_sort_machines(
         if not m.is_available_for(req_gpu_amount):
             continue
         if exclude_machine_id and m.machine_id == exclude_machine_id:
-            # 允许原节点如果恰好腾出了卡也可被选中？用户说原 node 无卡，如果恰好有卡其实也能选，不强行排除；仅在调用方显式指定时排除
             continue
         if wanted_gpus:
             name_low = m.gpu_name.lower()
@@ -138,6 +141,17 @@ def filter_and_sort_machines(
             max_price_per_gpu is not None
             and max_price_per_gpu > 0
             and m.price_per_gpu_hour > max_price_per_gpu + 1e-6
+        ):
+            continue
+        if (
+            min_expand_data_disk_gb > 0
+            and m.available_data_disk_gb < min_expand_data_disk_gb
+        ):
+            continue
+        if (
+            min_total_data_disk_gb > 0
+            and m.free_data_disk_gb > 0
+            and m.total_data_disk_gb < min_total_data_disk_gb
         ):
             continue
         matched.append(m)
@@ -527,6 +541,7 @@ class DemoAutoDLClient(AutoDLClient):
                 on_line=1,
                 binding_instance_num=4,
                 max_instance_num=16,
+                free_data_disk_bytes=50 * BYTES_PER_GB,
             ),
             Machine(
                 machine_id="m-west-b-205",
@@ -547,6 +562,7 @@ class DemoAutoDLClient(AutoDLClient):
                 on_line=1,
                 binding_instance_num=6,
                 max_instance_num=16,
+                free_data_disk_bytes=50 * BYTES_PER_GB,
             ),
             Machine(
                 machine_id="m-bj-b1-309",
@@ -567,6 +583,7 @@ class DemoAutoDLClient(AutoDLClient):
                 on_line=1,
                 binding_instance_num=3,
                 max_instance_num=16,
+                free_data_disk_bytes=50 * BYTES_PER_GB,
             ),
         ]
         if region_sign_list:

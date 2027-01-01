@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 CONFIG_DIR = Path.home() / ".config" / "autogpu"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+LOG_FILE = CONFIG_DIR / "autodl.log"
 
 
 class UserConfig(BaseModel):

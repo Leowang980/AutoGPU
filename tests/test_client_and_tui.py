@@ -11,6 +11,7 @@ from textual.widgets import Button, DataTable, Input, SelectionList, Switch
 
 from autogpu.app import AutoGPUApp, ConfirmCloneModal
 from autogpu.client import (
+    APIError,
     AuthError,
     AutoDLClient,
     DemoAutoDLClient,
@@ -82,7 +83,8 @@ def test_build_clone_payg_payload_copies_system_and_data_disk() -> None:
         cpu_arch="x86_64",
         image_cuda="12.1",
     )
-    machine = _sample_machine(disk_gb=30)
+    machine_small = _sample_machine(disk_gb=30)
+    machine_ok = _sample_machine(disk_gb=120)
     opts = CloneOptions(
         source_instance=src,
         snapshot=snap,
@@ -90,12 +92,16 @@ def test_build_clone_payg_payload_copies_system_and_data_disk() -> None:
         gpu_types=["RTX 4090"],
         req_gpu_amount=2,
         copy_data_disk=True,
-        expand_data_disk_gb=50,  # 超过目标机器 30GB，自动截断为 30GB
+        expand_data_disk_gb=50,
         keep_service_address=False,
         dry_run=False,
     )
 
-    payload = build_clone_payg_payload(opts, machine)
+    # 目标机器可扩容盘不足（30GB < 50GB）应直接拒绝，不能静默截断
+    with pytest.raises(APIError, match="可扩容数据盘不足"):
+        build_clone_payg_payload(opts, machine_small)
+
+    payload = build_clone_payg_payload(opts, machine_ok)
     assert payload["instance_uuid"] == "inst-src-001"
     info = payload["instance_info"]
     assert info["machine_id"] == "m-new-01"
@@ -103,16 +109,43 @@ def test_build_clone_payg_payload_copies_system_and_data_disk() -> None:
     assert info["req_gpu_amount"] == 2
     assert info["base_image_uuid"] == "PyTorch-2.3-CUDA12.1"
     assert info["copy_data_disk_after_clone"] is True
-    assert info["expand_data_disk"] == 30 * BYTES_PER_GB
+    assert info["expand_data_disk"] == 50 * BYTES_PER_GB
     assert payload["price_info"]["num"] == 2
-    assert payload["price_info"]["expand_data_disk"] == 30 * BYTES_PER_GB
+    assert payload["price_info"]["expand_data_disk"] == 50 * BYTES_PER_GB
+
+
+def test_machine_from_api_parses_real_autodl_disk_and_memory_fields() -> None:
+    m = Machine.from_api(
+        {
+            "machine_id": "m-real-01",
+            "machine_alias": "west-b-real",
+            "region_sign": "west-B",
+            "region_name": "西北B区",
+            "gpu_name": "RTX 5090 D",
+            "gpu_idle_num": 1,
+            "gpu_all_num": 8,
+            "payg_price": 3280,
+            "cpu_per_gpu": 16,
+            "mem_per_gpu": 90 * BYTES_PER_GB,
+            "max_instance_disk_size": 50 * BYTES_PER_GB,
+            "max_data_disk_expand_size": 250 * BYTES_PER_GB,
+            "on_line": 1,
+            "binding_instance_num": 2,
+            "max_instance_num": 16,
+        }
+    )
+    assert m.memory_per_gpu_gb == 90
+    assert m.free_data_disk_gb == 50
+    assert m.available_data_disk_gb == 250
+    assert m.total_data_disk_gb == 300
 
 
 def test_filter_and_sort_machines() -> None:
     machines = [
-        _sample_machine("m-expensive", "RTX 4090", idle=2, price_milli=2990),
-        _sample_machine("m-cheap", "RTX 4090", idle=1, price_milli=1980),
-        _sample_machine("m-4090d", "RTX 4090D", idle=2, price_milli=1700),
+        _sample_machine("m-expensive", "RTX 4090", idle=2, price_milli=2990, disk_gb=200),
+        _sample_machine("m-small-disk", "RTX 4090", idle=2, price_milli=1800, disk_gb=20),
+        _sample_machine("m-cheap", "RTX 4090", idle=1, price_milli=1980, disk_gb=80),
+        _sample_machine("m-4090d", "RTX 4090D", idle=2, price_milli=1700, disk_gb=200),
         _sample_machine("m-offline", "RTX 4090", idle=4, price_milli=1500, on_line=4),
         _sample_machine("m-other-gpu", "RTX 3090", idle=4, price_milli=1200),
     ]
@@ -121,8 +154,9 @@ def test_filter_and_sort_machines() -> None:
         req_gpu_amount=1,
         gpu_types=["RTX 4090"],
         max_price_per_gpu=2.5,
+        min_expand_data_disk_gb=50,
     )
-    # 选中 RTX 4090 不应误匹配 RTX 4090D
+    # 选中 RTX 4090 不应误匹配 RTX 4090D，且必须过滤掉可扩容盘 < 50GB 的 m-small-disk
     assert [m.machine_id for m in matched] == ["m-cheap"]
 
 
@@ -240,9 +274,11 @@ async def test_tui_demo_flow_query_and_dry_run_snipe() -> None:
         await pilot.pause(0.1)
         assert list(selector.selected) == ["RTX 4090D"]
 
-        # 测试 Claude Code / Codex 风格底部斜杠命令 /price 2.5
+        # 测试 Claude Code / Codex 风格底部斜杠命令 /price 2.5 与 /interval 1
         await app._handle_slash_command("/price 2.5")
+        await app._handle_slash_command("/interval 1")
         assert app.query_one("#inp-max-price", Input).value == "2.5"
+        assert app._read_clone_options().poll_interval_sec == 1.0
 
         # 按 m 查询可用 GPU 机器并自动跳到 Step 3 监控页
         await pilot.press("m")

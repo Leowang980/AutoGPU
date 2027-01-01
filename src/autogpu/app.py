@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 from datetime import datetime
 from typing import Literal
 
@@ -39,7 +40,7 @@ from autogpu.client import (
     RateLimitOrCaptchaError,
     filter_and_sort_machines,
 )
-from autogpu.config import CONFIG_FILE, UserConfig, load_config, save_config
+from autogpu.config import CONFIG_FILE, LOG_FILE, UserConfig, load_config, save_config
 from autogpu.models import (
     CloneOptions,
     GpuStockOption,
@@ -50,12 +51,25 @@ from autogpu.models import (
 )
 from autogpu.notifier import notify_all
 
-MIN_POLL_INTERVAL = 5.0
+MIN_POLL_INTERVAL = 1.0
 StepId = Literal["step-instances", "step-gpus", "step-monitor"]
+_RICH_TAG_RE = re.compile(r"\[/?[a-zA-Z0-9_ #.-]+\]")
 
 
 def _now_str() -> str:
     return datetime.now().strftime("%H:%M:%S")
+
+
+def _append_file_log(message: str) -> None:
+    """将活动日志同步写入本地日志文件，便于事后排查风控与选卡记录。"""
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        plain = _RICH_TAG_RE.sub("", message).replace("\n", " | ")
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {plain}\n")
+    except Exception:
+        pass
 
 
 class TokenModal(ModalScreen[tuple[str, str] | None]):
@@ -614,7 +628,7 @@ class AutoGPUApp(App[None]):
 
         mach_table = self.query_one("#machines-table", DataTable)
         mach_table.add_columns(
-            "GPU型号", "空闲/总", "单价(¥/h)", "地区", "可用盘", "CUDA", "CPU/内存", "机器节点"
+            "GPU型号", "空闲/总", "单价(¥/h)", "地区", "免费/+可扩", "CUDA", "CPU/内存", "机器节点"
         )
 
         self._refresh_mode_badge()
@@ -653,6 +667,8 @@ class AutoGPUApp(App[None]):
             self.query_one("#machines-table", DataTable).focus()
 
     def _log(self, message: str) -> None:
+        if not self.demo:
+            _append_file_log(message)
         try:
             log = self.query_one("#log-box", RichLog)
             log.write(f"[dim]{_now_str()}[/] {message}")
@@ -756,12 +772,18 @@ class AutoGPUApp(App[None]):
         table = self.query_one("#machines-table", DataTable)
         table.clear()
         for m in machines:
+            if m.free_data_disk_gb and m.available_data_disk_gb:
+                disk_col = f"{m.free_data_disk_gb}G/+{m.available_data_disk_gb}G"
+            elif m.available_data_disk_gb:
+                disk_col = f"+{m.available_data_disk_gb}G"
+            else:
+                disk_col = "-"
             table.add_row(
                 m.gpu_name,
                 f"{m.gpu_idle_num}/{m.gpu_all_num}",
                 f"¥{m.price_per_gpu_hour:.2f}",
                 f"{m.region_name} ({m.region_sign})",
-                f"{m.available_data_disk_gb}G" if m.available_data_disk_gb else "-",
+                disk_col,
                 m.highest_cuda_version or "-",
                 f"{m.cpu_per_gpu}C/{m.memory_per_gpu_gb}G" if m.cpu_per_gpu else "-",
                 m.machine_alias,
@@ -925,7 +947,7 @@ class AutoGPUApp(App[None]):
             raise ValueError("轮询间隔必须是数字（秒）。")
         if interval < MIN_POLL_INTERVAL:
             interval = MIN_POLL_INTERVAL
-            self.query_one("#inp-interval", Input).value = str(int(MIN_POLL_INTERVAL))
+            self.query_one("#inp-interval", Input).value = f"{MIN_POLL_INTERVAL:g}"
 
         copy_data = self.query_one("#sw-copy-data", Switch).value
         keep_addr = self.query_one("#sw-keep-addr", Switch).value
@@ -957,7 +979,10 @@ class AutoGPUApp(App[None]):
             instance_name=new_name,
         )
 
-    async def _query_matching_machines(self, options: CloneOptions) -> list[Machine]:
+    async def _query_matching_machines(
+        self, options: CloneOptions
+    ) -> tuple[list[Machine], int, int]:
+        """返回 (符合条件的机器列表, 服务端原始返回数, 因可扩容磁盘不足被过滤掉的数量)。"""
         chip_corp = (
             [options.snapshot.chip_corp]
             if options.snapshot and options.snapshot.chip_corp
@@ -975,14 +1000,29 @@ class AutoGPUApp(App[None]):
             chip_corp=chip_corp,
             cpu_arch=cpu_arch,
         )
-        matched = filter_and_sort_machines(
+        min_expand_gb = options.expand_data_disk_gb if options.copy_data_disk else 0
+        min_total_gb = (
+            options.source_instance.data_disk_used_gb if options.copy_data_disk else 0
+        )
+
+        # 先算不限制磁盘的候选数，用于统计被磁盘条件过滤的数量
+        pre_disk = filter_and_sort_machines(
             raw_machines,
             req_gpu_amount=options.req_gpu_amount,
             gpu_types=options.gpu_types,
             max_price_per_gpu=options.max_price_per_gpu,
         )
+        matched = filter_and_sort_machines(
+            raw_machines,
+            req_gpu_amount=options.req_gpu_amount,
+            gpu_types=options.gpu_types,
+            max_price_per_gpu=options.max_price_per_gpu,
+            min_expand_data_disk_gb=min_expand_gb,
+            min_total_data_disk_gb=min_total_gb,
+        )
+        disk_filtered = max(0, len(pre_disk) - len(matched))
         self._render_machines_table(matched)
-        return matched
+        return matched, len(raw_machines), disk_filtered
 
     async def _execute_clone(self, options: CloneOptions, machine: Machine) -> bool:
         self._log(
@@ -1044,13 +1084,23 @@ class AutoGPUApp(App[None]):
             f"GPU: {', '.join(options.gpu_types) or '不限'} × {options.req_gpu_amount} │ "
             f"最高价: {f'¥{options.max_price_per_gpu:.2f}/h' if options.max_price_per_gpu else '不限'} │ "
             f"拷贝数据盘: {'是' if options.copy_data_disk else '否'}"
+            + (
+                f" (需可扩容≥{options.expand_data_disk_gb}GB)"
+                if options.copy_data_disk and options.expand_data_disk_gb > 0
+                else ""
+            )
+            + f" │ 间隔: {options.poll_interval_sec:g}s"
         )
         try:
             while True:
                 self._snipe_round += 1
                 self._set_snipe_status(f"抢卡中 #{self._snipe_round}")
+                raw_cnt = 0
+                disk_filtered = 0
                 try:
-                    matched = await self._query_matching_machines(options)
+                    matched, raw_cnt, disk_filtered = await self._query_matching_machines(
+                        options
+                    )
                 except AuthError as exc:
                     self._log(f"[bold red]✗ 登录失效，自动停止:[/] {exc}")
                     await notify_all("AutoGPU 登录失效", str(exc), self.cfg.webhook_url)
@@ -1068,6 +1118,7 @@ class AutoGPUApp(App[None]):
                     self._log(
                         f"[bold green]✓ 第 {self._snipe_round} 轮命中 {len(matched)} 台[/] → "
                         f"{best.gpu_name} ({best.gpu_idle_num}/{best.gpu_all_num}) "
+                        f"可扩+{best.available_data_disk_gb}G "
                         f"¥{best.price_per_gpu_hour:.2f}/h @ {best.machine_alias}"
                     )
                     try:
@@ -1081,7 +1132,14 @@ class AutoGPUApp(App[None]):
                     except APIError as exc:
                         self._log(f"[yellow]⚠[/] 下单失败（可能已被抢走），继续蹲守: {exc}")
                 else:
-                    self._log(f"[dim]· 第 {self._snipe_round} 轮：暂无符合条件的空闲 GPU[/]")
+                    extra_reason = (
+                        f"（其中 {disk_filtered} 台可扩容盘不足 <{options.expand_data_disk_gb}GB 已跳过）"
+                        if disk_filtered > 0
+                        else (f"（服务端返回 {raw_cnt} 台）" if raw_cnt > 0 else "")
+                    )
+                    self._log(
+                        f"[dim]· 第 {self._snipe_round} 轮：暂无符合条件的空闲 GPU{extra_reason}[/]"
+                    )
 
                 jitter = random.uniform(0.85, 1.25)
                 sleep_sec = max(MIN_POLL_INTERVAL, options.poll_interval_sec * jitter)
@@ -1117,7 +1175,7 @@ class AutoGPUApp(App[None]):
                 "  /disk on|off        开关同时拷贝数据盘\n"
                 "  /price <元|none>    设置最高单价，如 /price 2.5 或 /price none\n"
                 "  /num <1-8>          设置 GPU 卡数\n"
-                "  /interval <秒>      设置轮询间隔（最低 5 秒）\n"
+                "  /interval <秒>      设置轮询间隔（最低 1 秒）\n"
                 "  /name <备注>        设置新实例名称\n"
                 "  /query              立即查询当前可用 GPU 机台\n"
                 "  /snipe  /stop       开始 / 停止自动抢卡\n"
@@ -1322,8 +1380,18 @@ class AutoGPUApp(App[None]):
                 f"型号: {', '.join(options.gpu_types) or '不限'} │ 空闲≥{options.req_gpu_amount}卡）..."
             )
             try:
-                matched = await self._query_matching_machines(options)
-                self._log(f"[green]✓[/] 找到 {len(matched)} 台符合条件的机器。")
+                matched, raw_cnt, disk_filtered = await self._query_matching_machines(
+                    options
+                )
+                extra = (
+                    f"（另有 {disk_filtered} 台因可扩容数据盘不足已过滤）"
+                    if disk_filtered > 0
+                    else ""
+                )
+                self._log(
+                    f"[green]✓[/] 找到 {len(matched)} 台符合条件的机器"
+                    f"（服务端返回 {raw_cnt} 台）{extra}。"
+                )
             except Exception as exc:
                 self._log(f"[red]✗ 查询失败:[/] {exc}")
 
