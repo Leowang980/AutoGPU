@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -361,6 +362,30 @@ async def test_manual_clone_rechecks_mode_after_confirmation(offline_app, order_
     order_request.assert_not_awaited()
 
 
+async def test_source_change_invalidates_pending_clones(offline_app, order_request) -> None:
+    app, _ = offline_app
+    options = app._read_clone_options()
+    started = asyncio.Event()
+
+    async def slow_query(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return [_sample_machine()]
+
+    app.client.list_machines.side_effect = slow_query
+    await app._handle_slash_command("/snipe")
+    task = app._snipe_task
+    await asyncio.wait_for(started.wait(), 1)
+    await app._select_instance(None)
+    await asyncio.wait_for(task, 1)
+    assert app._snipe_task is None
+    assert app.selected_machine is None
+    await app._run_manual_clone(options, _sample_machine())
+    order_request.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "response",
     [
@@ -428,6 +453,59 @@ async def test_query_error_retries_before_single_order(
     await asyncio.wait_for(app._snipe_task, 1)
     assert app.client.list_machines.await_count == 2
     order_request.assert_awaited_once()
+
+
+async def test_clone_refresh_keeps_original_source_for_next_live_order(monkeypatch) -> None:
+    source = _sample_instance()
+    updated = replace(source, gpu_idle_num=2)
+    clone = replace(source, uuid="inst-demo-cloned-999", status="running")
+    client = DemoAutoDLClient()
+    lists = AsyncMock(side_effect=[[source], [clone, updated], [updated, clone]])
+    monkeypatch.setattr(client, "list_instances", lists)
+    app = AutoGPUApp(demo=True, client=client, config=UserConfig())
+    async with app.run_test(size=(120, 38)) as pilot:
+        await app.workers.wait_for_complete()
+        await app._handle_slash_command("/live")
+        assert await app._execute_clone(app._read_clone_options(), _sample_machine())
+        await pilot.pause()
+        table = app.query_one("#instances-table", DataTable)
+        assert app.selected_instance is updated
+        assert table.cursor_row == 1
+        assert app.selected_snapshot.instance_uuid == source.uuid
+        payload = build_clone_payg_payload(app._read_clone_options(), _sample_machine())
+        assert payload["instance_uuid"] == source.uuid
+
+        # 用户明确选择新实例后，手动刷新也要跟随 UUID，而不是固定某一行。
+        await pilot.press("1", "up")
+        await app.workers.wait_for_complete()
+        assert app.selected_instance is clone
+        await app._handle_slash_command("/refresh")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.selected_instance is clone
+        assert table.cursor_row == 1
+
+
+async def test_missing_source_requires_explicit_reselection(monkeypatch) -> None:
+    source = _sample_instance()
+    other = replace(source, uuid="other")
+    client = DemoAutoDLClient()
+    lists = AsyncMock(side_effect=[[source], [other], [other]])
+    monkeypatch.setattr(client, "list_instances", lists)
+    app = AutoGPUApp(demo=True, client=client, config=UserConfig())
+    async with app.run_test(size=(120, 38)) as pilot:
+        await app.workers.wait_for_complete()
+        assert app.selected_instance is source
+        for _ in range(2):
+            await app._load_account_and_instances()
+            await pilot.pause()
+            assert app.selected_instance is None
+            assert app.selected_snapshot is None
+            with pytest.raises(ValueError, match="选择"):
+                app._read_clone_options()
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        assert app.selected_instance is other
 
 
 @pytest.mark.asyncio

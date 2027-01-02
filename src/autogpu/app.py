@@ -518,6 +518,7 @@ class AutoGPUApp(App[None]):
         self.instances: list[Instance] = []
         self.machines: list[Machine] = []
         self.selected_instance: Instance | None = None
+        self._source_selection_required = False
         self.selected_snapshot: InstanceSnapshot | None = None
         self.selected_machine: Machine | None = None
         self.user_name: str = "未登录"
@@ -740,10 +741,27 @@ class AutoGPUApp(App[None]):
             self.balance = balance
             self.instances = instances
             self._refresh_account_bar()
-            self._render_instances_table()
+            previous = self.selected_instance
+            source = None
+            if previous is not None:
+                source = next((i for i in instances if i.uuid == previous.uuid), None)
+            elif instances and not self._source_selection_required:
+                source = instances[0]
+
+            # 清空后插入首行会触发高亮事件，不能让它替用户切换克隆源。
+            table = self.query_one("#instances-table", DataTable)
+            with table.prevent(DataTable.RowHighlighted):
+                self._render_instances_table(table)
+                if source is not None:
+                    table.move_cursor(row=table.get_row_index(source.uuid))
             self._log(f"[green]✓[/] 已加载 {len(instances)} 个实例，账户余额 ¥{balance:.2f}。")
-            if instances:
-                await self._select_instance(instances[0])
+            if source is not None:
+                await self._select_instance(source)
+            elif previous is not None:
+                await self._select_instance(None)
+                warning = "刷新后找不到之前选中的源实例，请在第 1 步重新选择并按回车。"
+                self._log(f"[bold yellow]⚠ {warning}[/]")
+                self.notify(warning, severity="warning")
         except AuthError as exc:
             self._log(f"[bold red]✗[/] {exc}")
             self.user_name = "Token无效/过期"
@@ -751,8 +769,7 @@ class AutoGPUApp(App[None]):
         except Exception as exc:
             self._log(f"[red]✗[/] 加载实例列表失败: {exc}")
 
-    def _render_instances_table(self) -> None:
-        table = self.query_one("#instances-table", DataTable)
+    def _render_instances_table(self, table: DataTable) -> None:
         table.clear()
         for inst in self.instances:
             idle_str = "-" if inst.gpu_idle_num is None else (
@@ -812,9 +829,21 @@ class AutoGPUApp(App[None]):
         ]
         return peers or [region_sign]
 
-    async def _select_instance(self, inst: Instance) -> None:
+    async def _select_instance(self, inst: Instance | None) -> None:
+        if self.selected_instance and (inst is None or inst.uuid != self.selected_instance.uuid):
+            if self._snipe_task is not None and self._snipe_task is not asyncio.current_task():
+                self._stop_snipe_task()
+            self._render_machines_table([])
         self.selected_instance = inst
         self.selected_snapshot = None
+        self._source_selection_required = inst is None
+        if inst is None:
+            self.locked_regions = []
+            self.query_one("#gpu-region-badge", Static).update("当前区：未选择")
+            self._update_instance_strip()
+            self._refresh_context_pill()
+            return
+
         self.locked_regions = self._peer_regions_for(inst.region_sign)
 
         self.query_one("#inp-expand-gb", Input).value = str(inst.expand_data_disk_gb)
@@ -1024,10 +1053,14 @@ class AutoGPUApp(App[None]):
             min_total_data_disk_gb=min_total_gb,
         )
         disk_filtered = max(0, len(pre_disk) - len(matched))
-        self._render_machines_table(matched)
+        if self.selected_instance and self.selected_instance.uuid == options.source_instance.uuid:
+            self._render_machines_table(matched)
         return matched, len(raw_machines), disk_filtered
 
     async def _execute_clone(self, options: CloneOptions, machine: Machine) -> bool:
+        if not self.selected_instance or self.selected_instance.uuid != options.source_instance.uuid:
+            self._log("[yellow]源实例已改变，已取消本次克隆。[/]")
+            return False
         if options.dry_run != self.query_one("#sw-dry-run", Switch).value:
             self._log("[yellow]模式已改变，已取消本次克隆。[/]")
             return False
