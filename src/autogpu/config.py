@@ -20,7 +20,7 @@ class UserConfig(BaseModel):
     default_poll_interval: float = 10.0
     copy_data_disk: bool = True
     keep_service_address: bool = False
-    dry_run: bool = True
+    dry_run: bool = Field(default=True, exclude=True)
     webhook_url: str = ""
 
 
@@ -30,6 +30,8 @@ def load_config(path: Path = CONFIG_FILE) -> UserConfig:
     if path.exists():
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
+            # LIVE 只在当前会话有效，忽略旧版本保存的实单模式。
+            raw.pop("dry_run", None)
             cfg = UserConfig.model_validate(raw)
         except Exception:
             cfg = UserConfig()

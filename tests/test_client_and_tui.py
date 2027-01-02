@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -19,7 +21,7 @@ from autogpu.client import (
     build_clone_payg_payload,
     filter_and_sort_machines,
 )
-from autogpu.config import UserConfig
+from autogpu.config import UserConfig, load_config, save_config
 from autogpu.models import BYTES_PER_GB, CloneOptions, Instance, InstanceSnapshot, Machine
 
 
@@ -267,6 +269,165 @@ async def test_client_classifies_auth_and_captcha_errors() -> None:
         await client.list_machines(region_sign_list=["west-B"])
 
     await client.close()
+
+
+@pytest.fixture(autouse=True)
+def notifications(monkeypatch):
+    mock = AsyncMock()
+    monkeypatch.setattr("autogpu.app.notify_all", mock)
+    return mock
+
+
+def test_live_mode_is_session_only(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    path.write_text('{"dry_run": false, "default_gpu_count": 2}')
+    cfg = load_config(path)
+    assert cfg.dry_run and cfg.default_gpu_count == 2
+    cfg.dry_run = False
+    save_config(cfg, path)
+    assert json.loads(path.read_text()).get("dry_run", True) is True
+
+
+@pytest.fixture
+def order_request():
+    return AsyncMock(return_value=httpx.Response(200, json={"code": "Success"}))
+
+
+@pytest.fixture
+async def offline_app(monkeypatch, order_request):
+    client = AutoDLClient(token="fake-token")
+    client._client = httpx.AsyncClient(
+        base_url="https://test.invalid", transport=httpx.MockTransport(order_request)
+    )
+    monkeypatch.setattr(client, "list_machines", AsyncMock(return_value=[_sample_machine()]))
+    app = AutoGPUApp(demo=True, client=client, config=UserConfig())
+    monkeypatch.setattr(app, "_initial_load", AsyncMock())
+    app.selected_instance = _sample_instance()
+    async with app.run_test(size=(120, 38)) as pilot:
+        await app._handle_slash_command("/live")
+        yield app, pilot
+
+
+@pytest.mark.parametrize("control", ["command", "key", "switch", "restart"])
+async def test_switch_to_dry_stops_live_before_order(offline_app, order_request, control) -> None:
+    app, pilot = offline_app
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_query(**kwargs):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            pass  # 即使查询忽略取消并返回了命中的机器，也不能下单
+        return [_sample_machine()]
+
+    app.client.list_machines.side_effect = slow_query
+    await app._handle_slash_command("/snipe")
+    old = app._snipe_task
+    await asyncio.wait_for(started.wait(), 1)
+    if control == "key":
+        await pilot.press("d")
+    elif control == "switch":
+        app.query_one("#sw-dry-run", Switch).value = True
+    else:
+        await app._handle_slash_command("/dry")
+    assert app.query_one("#sw-dry-run", Switch).value
+    assert app._snipe_task is None
+
+    if control == "restart":
+        # 在旧任务退出之前，立即启动同样是 LIVE 的新任务。
+        app.client.list_machines.side_effect = None
+        app.client.list_machines.return_value = []
+        await app._handle_slash_command("/live")
+        await app._handle_slash_command("/snipe")
+        new = app._snipe_task
+    release.set()
+    await asyncio.wait_for(old, 1)
+    order_request.assert_not_awaited()
+    if control == "restart":
+        assert app._snipe_task is new and new is not old
+        assert str(app.query_one("#btn-snipe", Button).label) == "停止抢卡 (s)"
+        await app._handle_slash_command("/stop")
+        await asyncio.gather(new, return_exceptions=True)
+
+
+async def test_manual_clone_rechecks_mode_after_confirmation(offline_app, order_request) -> None:
+    app, _ = offline_app
+    options = app._read_clone_options()
+    assert not options.dry_run
+    await app._handle_slash_command("/dry")
+    await app._run_manual_clone(options, _sample_machine())
+    order_request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.ReadTimeout("response lost"),
+        httpx.Response(502, text="Bad Gateway"),
+        httpx.Response(200, json=[]),
+        httpx.Response(503, json={"code": "Success"}),
+        httpx.Response(200, json={"code": "UnknownError"}),
+    ],
+    ids=["timeout", "gateway", "malformed", "http_error", "unknown_code"],
+)
+async def test_lost_clone_response_never_retries(
+    offline_app, order_request, notifications, response
+) -> None:
+    app, _ = offline_app
+    order_request.side_effect = [response]
+    await app._handle_slash_command("/snipe")
+    await asyncio.wait_for(app._snipe_task, 1)
+    order_request.assert_awaited_once()
+    request = order_request.await_args.args[0]
+    assert request.method == "POST"
+    assert request.url.path == "/api/v1/order/instance/clone/payg"
+    assert app._snipe_task is None
+    assert "核对" in notifications.await_args.args[1]
+
+
+async def test_dry_after_post_preserves_response_and_blocks_second_order(
+    offline_app, order_request, notifications
+) -> None:
+    app, _ = offline_app
+    sent = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_response(request):
+        sent.set()
+        await release.wait()
+        return httpx.Response(200, json={"code": "Success"})
+
+    order_request.side_effect = delayed_response
+    await app._handle_slash_command("/snipe")
+    task = app._snipe_task
+    await asyncio.wait_for(sent.wait(), 1)
+    await app._handle_slash_command("/dry")
+    await app._handle_slash_command("/stop")
+    await app._handle_slash_command("/live")
+    await app._handle_slash_command("/snipe")
+    app.action_clone_selected()
+    assert not isinstance(app.screen, ConfirmCloneModal)
+    assert app._snipe_task is task
+    release.set()
+    await asyncio.wait_for(task, 1)
+    order_request.assert_awaited_once()
+    assert "成功" in notifications.await_args.args[0]
+    assert app._snipe_task is None
+
+
+async def test_query_error_retries_before_single_order(
+    offline_app, order_request, monkeypatch
+) -> None:
+    app, _ = offline_app
+    app.client.list_machines.side_effect = [APIError("network error"), [_sample_machine()]]
+    monkeypatch.setattr("autogpu.app.MIN_POLL_INTERVAL", 0)
+    app.query_one("#inp-interval", Input).value = "0"
+    await app._handle_slash_command("/snipe")
+    await asyncio.wait_for(app._snipe_task, 1)
+    assert app.client.list_machines.await_count == 2
+    order_request.assert_awaited_once()
 
 
 @pytest.mark.asyncio

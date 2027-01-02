@@ -524,6 +524,7 @@ class AutoGPUApp(App[None]):
         self.balance: float | None = None
 
         self._snipe_task: asyncio.Task[None] | None = None
+        self._live_pending = False
         self._snipe_round: int = 0
         self._gpu_options_loaded_once: bool = False
 
@@ -631,7 +632,8 @@ class AutoGPUApp(App[None]):
             "GPU型号", "空闲/总", "单价(¥/h)", "地区", "免费/+可扩", "CUDA", "CPU/内存", "机器节点"
         )
 
-        self._refresh_mode_badge()
+        # 同步响应开关变更，避免等待 Switch.Changed 消息期间仍按旧模式下单。
+        self.watch(self.query_one("#sw-dry-run", Switch), "value", self._on_dry_run_changed)
         if self.demo:
             self._log("[cyan]●[/] 离线演示模式已就绪（--demo），不会触碰真实账号。")
         elif not self.cfg.token:
@@ -675,8 +677,10 @@ class AutoGPUApp(App[None]):
         except Exception:
             pass
 
-    def _refresh_mode_badge(self) -> None:
-        dry_run = self.query_one("#sw-dry-run", Switch).value
+    def _on_dry_run_changed(self, dry_run: bool) -> None:
+        if self._snipe_task is not None or self._live_pending:
+            self._stop_snipe_task()
+        self.cfg.dry_run = dry_run
         badge = self.query_one("#status-mode", Static)
         badge.remove_class("mode-dry", "mode-live")
         if dry_run:
@@ -960,7 +964,6 @@ class AutoGPUApp(App[None]):
         self.cfg.default_poll_interval = interval
         self.cfg.copy_data_disk = copy_data
         self.cfg.keep_service_address = keep_addr
-        self.cfg.dry_run = dry_run
         if not self.demo:
             save_config(self.cfg)
 
@@ -1025,12 +1028,42 @@ class AutoGPUApp(App[None]):
         return matched, len(raw_machines), disk_filtered
 
     async def _execute_clone(self, options: CloneOptions, machine: Machine) -> bool:
+        if options.dry_run != self.query_one("#sw-dry-run", Switch).value:
+            self._log("[yellow]模式已改变，已取消本次克隆。[/]")
+            return False
+        if self._live_pending or (
+            self._snipe_task is not None and self._snipe_task is not asyncio.current_task()
+        ):
+            self._log("[yellow]已有抢卡或下单任务，已跳过本次克隆。[/]")
+            return False
         self._log(
             f"[bold yellow]▸ 发起克隆[/] {options.source_instance.display_name} → "
             f"{machine.gpu_name}×{options.req_gpu_amount} @ {machine.machine_alias} "
             f"(¥{machine.price_per_gpu_hour:.2f}/h, 拷贝数据盘={options.copy_data_disk})"
         )
-        result = await self.client.clone_instance_payg(options, machine)
+        # 一旦开始提交，响应丢失也不能推断订单未创建。手动和自动克隆共用此边界。
+        self._live_pending = not options.dry_run
+        if self._live_pending:
+            self._set_snipe_status("LIVE 订单待确认")
+        try:
+            result = await self.client.clone_instance_payg(options, machine)
+        except (AuthError, RateLimitOrCaptchaError) as exc:
+            self._log(f"[bold red]⚠ 克隆触发风控/认证错误，已停止:[/] {exc}")
+            await notify_all("AutoGPU 需要人工介入", str(exc), self.cfg.webhook_url)
+            return False
+        except Exception as exc:
+            if options.dry_run:
+                self._log(f"[red]试运行失败：{exc}[/]")
+                return False
+            warning = "未确认下单成功，不会自动重试。请先到 AutoDL 控制台核对实例和订单。"
+            self._log(f"[bold red]⚠ {warning}[/] {exc}")
+            self.notify(warning, severity="error", timeout=15)
+            await notify_all("AutoGPU 克隆订单待核对", warning, self.cfg.webhook_url)
+            return False
+        finally:
+            if self._live_pending:
+                self._live_pending = False
+                self._set_snipe_status("待命")
         if result.dry_run:
             self._log(f"[bold cyan]✓[/] {result.message}")
             payload_preview = json.dumps(result.payload, ensure_ascii=False)
@@ -1063,17 +1096,23 @@ class AutoGPUApp(App[None]):
         return True
 
     def _stop_snipe_task(self, *, update_ui: bool = True) -> None:
+        if self._live_pending:
+            self._log("[bold yellow]⚠ 已发出的 LIVE 请求无法撤回，请到 AutoDL 控制台核对订单。[/]")
+            if update_ui:
+                # 保留正在等待的响应，提交结束后任务必定退出。
+                return
         if self._snipe_task is not None and not self._snipe_task.done():
             self._snipe_task.cancel()
+            self._log("[yellow]● 已停止自动抢卡。[/]")
         self._snipe_task = None
         if update_ui:
-            try:
-                btn = self.query_one("#btn-snipe", Button)
-                btn.label = "开始自动抢卡 (s)"
-                btn.variant = "success"
-                self._set_snipe_status("待命")
-            except Exception:
-                pass
+            self._reset_snipe_ui()
+
+    def _reset_snipe_ui(self) -> None:
+        btn = self.query_one("#btn-snipe", Button)
+        btn.label = "开始自动抢卡 (s)"
+        btn.variant = "success"
+        self._set_snipe_status("待命")
 
     async def _snipe_loop(self, options: CloneOptions) -> None:
         self._snipe_round = 0
@@ -1113,6 +1152,9 @@ class AutoGPUApp(App[None]):
                     self._log(f"[yellow]⚠[/] 第 {self._snipe_round} 轮查询失败（稍后重试）: {exc}")
                     matched = []
 
+                # 查询返回前可能已停止并重启，即使新旧任务都是 LIVE 也不能继续。
+                if self._snipe_task is not asyncio.current_task():
+                    break
                 if matched:
                     best = matched[0]
                     self._log(
@@ -1121,16 +1163,9 @@ class AutoGPUApp(App[None]):
                         f"可扩+{best.available_data_disk_gb}G "
                         f"¥{best.price_per_gpu_hour:.2f}/h @ {best.machine_alias}"
                     )
-                    try:
-                        await self._execute_clone(options, best)
+                    if await self._execute_clone(options, best):
                         self._log("[bold green]● 任务完成，已自动停止监控（防止重复扣费）。[/]")
-                        break
-                    except (AuthError, RateLimitOrCaptchaError) as exc:
-                        self._log(f"[bold red]⚠ 克隆触发风控/认证错误，已停止:[/] {exc}")
-                        await notify_all("AutoGPU 需要人工介入", str(exc), self.cfg.webhook_url)
-                        break
-                    except APIError as exc:
-                        self._log(f"[yellow]⚠[/] 下单失败（可能已被抢走），继续蹲守: {exc}")
+                    break
                 else:
                     extra_reason = (
                         f"（其中 {disk_filtered} 台可扩容盘不足 <{options.expand_data_disk_gb}GB 已跳过）"
@@ -1144,17 +1179,10 @@ class AutoGPUApp(App[None]):
                 jitter = random.uniform(0.85, 1.25)
                 sleep_sec = max(MIN_POLL_INTERVAL, options.poll_interval_sec * jitter)
                 await asyncio.sleep(sleep_sec)
-        except asyncio.CancelledError:
-            self._log("[yellow]● 已手动停止自动抢卡。[/]")
         finally:
-            self._snipe_task = None
-            try:
-                btn = self.query_one("#btn-snipe", Button)
-                btn.label = "开始自动抢卡 (s)"
-                btn.variant = "success"
-                self._set_snipe_status("待命")
-            except Exception:
-                pass
+            if self._snipe_task is asyncio.current_task():
+                self._snipe_task = None
+                self._reset_snipe_ui()
 
     # ---- 斜杠命令解析（Claude Code / Codex 风格） ----
 
@@ -1171,7 +1199,7 @@ class AutoGPUApp(App[None]):
             self._log(
                 "[bold cyan]可用命令：[/]\n"
                 "  /1  /2  /3          切换步骤（源实例 / 目标GPU / 抢卡监控）\n"
-                "  /live  /dry         切换真实下单 / 试运行模式\n"
+                "  /live  /dry         切换模式并停止当前抢卡，已发订单无法撤回\n"
                 "  /disk on|off        开关同时拷贝数据盘\n"
                 "  /price <元|none>    设置最高单价，如 /price 2.5 或 /price none\n"
                 "  /num <1-8>          设置 GPU 卡数\n"
@@ -1191,11 +1219,9 @@ class AutoGPUApp(App[None]):
             self._switch_step("step-monitor")
         elif cmd == "/live":
             self.query_one("#sw-dry-run", Switch).value = False
-            self._refresh_mode_badge()
             self._log("[bold red]● 已切换为 LIVE 真实下单模式（请确认目标 GPU 与最高单价）。[/]")
         elif cmd == "/dry":
             self.query_one("#sw-dry-run", Switch).value = True
-            self._refresh_mode_badge()
             self._log("[yellow]● 已切换为 DRY-RUN 试运行模式。[/]")
         elif cmd == "/disk":
             val = args[0].lower() if args else "toggle"
@@ -1244,10 +1270,6 @@ class AutoGPUApp(App[None]):
             self._log(f"[yellow]⚠ 未知命令: {text}（输入 /help 查看全部命令）[/]")
 
     # ---- 事件与快捷键 ----
-
-    @on(Switch.Changed, "#sw-dry-run")
-    def _on_dry_run_changed(self) -> None:
-        self._refresh_mode_badge()
 
     @on(Switch.Changed, "#sw-copy-data")
     def _on_copy_data_changed(self) -> None:
@@ -1349,7 +1371,6 @@ class AutoGPUApp(App[None]):
     def action_toggle_dry_run(self) -> None:
         sw = self.query_one("#sw-dry-run", Switch)
         sw.value = not sw.value
-        self._refresh_mode_badge()
         self._log(
             f"● 当前模式已切换为: {'DRY-RUN 试运行' if sw.value else 'LIVE 真实下单'}"
         )
@@ -1399,6 +1420,9 @@ class AutoGPUApp(App[None]):
 
     def action_clone_selected(self) -> None:
         self._switch_step("step-monitor")
+        if self._snipe_task is not None or self._live_pending:
+            self._log("[yellow]请先停止自动抢卡并等待当前订单返回，再手动克隆。[/]")
+            return
         try:
             options = self._read_clone_options()
         except ValueError as exc:
@@ -1429,7 +1453,7 @@ class AutoGPUApp(App[None]):
             self._log(f"[bold red]✗ 克隆失败:[/] {exc}")
 
     def action_toggle_snipe(self) -> None:
-        if self._snipe_task is not None and not self._snipe_task.done():
+        if self._live_pending or self._snipe_task is not None:
             self._stop_snipe_task()
             return
 

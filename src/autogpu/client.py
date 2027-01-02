@@ -231,16 +231,20 @@ class AutoDLClient:
                 f"接口返回非 JSON 内容 (HTTP {resp.status_code}): {text_preview}"
             ) from exc
 
+        if not isinstance(data, dict):
+            raise APIError(f"接口响应格式异常 (HTTP {resp.status_code})")
         code = str(data.get("code") or "")
         msg = str(data.get("msg") or "")
         if code == "AuthorizeFailed":
             raise AuthError(f"登录态失效: {msg or '请重新获取浏览器 Authorization Token'}")
 
-        if code != "Success":
+        if not resp.is_success or code != "Success":
             lowered = f"{code} {msg}".lower()
             if any(k in lowered for k in CAPTCHA_OR_LIMIT_KEYWORDS):
                 raise RateLimitOrCaptchaError(f"触发平台风控/验证 ({code}): {msg}")
-            raise APIError(f"接口错误 ({code}): {msg or '未知错误'}")
+            raise APIError(
+                f"接口错误 (HTTP {resp.status_code}, {code or '无业务码'}): {msg or '未知错误'}"
+            )
 
         return data
 
